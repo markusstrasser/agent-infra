@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import worktree_gc
+from test_worktree_gc_landed import _make_repo, git
 
 
 @dataclass
@@ -600,3 +601,49 @@ def test_audit_flushes_classified_row_before_next_proof(
     monkeypatch.setattr(worktree_gc, "_worktree_state_hold", proof)
     with pytest.raises(RuntimeError, match="second proof unfinished"):
         worktree_gc.main()
+
+
+def audited_git_calls(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[worktree_gc.WorktreeRow], list[list[str]]]:
+    """Audit every tree of a new repo; return its rows and the git commands it ran."""
+    recorded: list[list[str]] = []
+    original = subprocess.run
+
+    def record(cmd: list[str], *args: object, **kwargs: object) -> object:
+        if cmd[0] == "git":
+            recorded.append(list(cmd))
+        return original(cmd, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worktree_gc, "_TREE_LFS", {})
+        patch.setattr(subprocess, "run", record)
+        rows = worktree_gc.audit_repo(repo, with_size=False)
+    return rows, recorded
+
+
+def test_audit_reads_each_stash_peer_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Twice the trees cost at most twice the git calls: each peer is located once.
+
+    Every tree's stash check asked every peer for its location and HEAD, N^2 reads; the
+    arena audit of 2026-11-12 spent 102 of its 151 s there with 40 trees.
+    """
+    calls: dict[int, int] = {}
+    for count in (3, 6):
+        root = tmp_path / f"size-{count}"
+        root.mkdir()
+        repo = _make_repo(root / "repo")
+        for index in range(count):
+            lane = str(root / f"lane-{index}")
+            git(repo, "worktree", "add", "-q", "-b", f"lane-{index}", lane, "main")
+        # Attributed to main, so each tree's inventory asks which peers hold branches.
+        (repo / "file").write_text("main's unique stash\n")
+        git(repo, "stash", "push", "-m", "main checkpoint")
+        rows, recorded = audited_git_calls(repo, monkeypatch)
+        assert [r.hold_reason for r in rows] == [None] * count
+        located = [cmd for cmd in recorded if "--show-toplevel" in cmd]
+        assert len(located) == count + 1  # the main checkout and each lane, once
+        calls[count] = len(recorded)
+    assert calls[6] <= 2 * calls[3], calls

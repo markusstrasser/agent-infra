@@ -1633,11 +1633,56 @@ def _check_index_tree_cache(
                 raise ValueError("TREE cache does not match index entries")
 
 
+# Peers that _live_peer_branches confirmed, per repository (its resolved common
+# directory): the `git worktree list --porcelain -z` output they were confirmed under,
+# and per (resolved peer path, listed branch) the stat stamp of the peer's .git entry.
+# Only a confirmation is kept, never a miss or an error, and every call re-reads the
+# listing: a tree that switches branch, commits, is added or removed, or loses its
+# unlocked directory changes it and drops every confirmation. The stamp covers what the
+# listing cannot show (git 2.54): another repository's checkout in a peer's place, or a
+# locked peer deleted and re-created. The removal vetoes read these too, after the audit.
+_PEER_CONFIRMED: dict[Path, tuple[str, dict[tuple[Path, str], tuple[int, ...]]]] = {}
+
+
+def _git_entry_stamp(checkout: Path) -> tuple[int, ...] | None:
+    """Identity of checkout/.git and of what git reads through it; None if unreadable.
+
+    lstat sees the entry replaced; stat also sees a symlink's target rewritten.
+    """
+    try:
+        infos = (os.lstat(checkout / ".git"), os.stat(checkout / ".git"))
+    except OSError:
+        return None
+    return tuple(
+        value
+        for info in infos
+        for value in (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+    )
+
+
 def _live_peer_branches(wt: Path, common: Path) -> set[str]:
-    """Exact branch refs backed by a different, existing checkout of this repository."""
+    """Exact branch refs backed by a different, existing checkout of this repository.
+
+    Auditing every tree of a repository asked each tree for every peer's location and
+    HEAD: 2.55 s a call and 102 s of a 151 s arena audit (40 trees, 2026-11-12). A peer
+    confirmed under the same listing and .git entry (_PEER_CONFIRMED) is not asked
+    again, so auditing N trees costs O(N) git calls.
+    """
     records = run(
         ["git", "worktree", "list", "--porcelain", "-z"], cwd=wt, check=True
     ).stdout
+    own, shared = wt.resolve(), common.resolve()
+    listing, confirmed = _PEER_CONFIRMED.get(shared, (None, {}))
+    if listing != records:
+        confirmed = {}
+        _PEER_CONFIRMED[shared] = (records, confirmed)
     branches: set[str] = set()
     for record in records.split("\0\0"):
         if not record:
@@ -1655,7 +1700,14 @@ def _live_peer_branches(wt: Path, common: Path) -> set[str]:
         if len(refs) != 1:
             raise RuntimeError("stash peer branch inventory ambiguous")
         peer = Path(fields[0].removeprefix("worktree "))
-        if peer.resolve() == wt.resolve() or not peer.is_dir():
+        resolved = peer.resolve()
+        if resolved == own or not peer.is_dir():
+            continue
+        # Stamped before git reads the peer, so a .git entry replaced during the reads
+        # leaves a stale stamp and the next call asks again.
+        stamp = _git_entry_stamp(resolved)
+        if stamp is not None and confirmed.get((resolved, refs[0])) == stamp:
+            branches.add(refs[0])
             continue
         location = run(
             [
@@ -1671,8 +1723,8 @@ def _live_peer_branches(wt: Path, common: Path) -> set[str]:
         if len(location) != 2:
             raise RuntimeError("stash peer repository location unknown")
         if (
-            Path(location[0]).resolve() != peer.resolve()
-            or Path(location[1]).resolve() != common.resolve()
+            Path(location[0]).resolve() != resolved
+            or Path(location[1]).resolve() != shared
         ):
             continue
         current = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=peer)
@@ -1680,6 +1732,8 @@ def _live_peer_branches(wt: Path, common: Path) -> set[str]:
             raise RuntimeError("stash peer HEAD evidence unknown")
         if current.returncode == 0 and current.stdout.strip() == refs[0]:
             branches.add(refs[0])
+            if stamp is not None:
+                confirmed[(resolved, refs[0])] = stamp
     return branches
 
 

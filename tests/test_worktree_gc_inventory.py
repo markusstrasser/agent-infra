@@ -587,6 +587,55 @@ def test_stash_attributed_to_this_branch_holds_all_entries(
     assert not worktree_gc.dirty_work_on_default(repo, wt)
 
 
+@pytest.mark.parametrize(
+    "change", ["switch", "detach", "other-repository", "locked-deleted"]
+)
+def test_peer_change_between_calls_is_seen(repo: Path, change: str) -> None:
+    """A peer confirmed by one call is checked again when the next one runs."""
+    wt = lane(repo)
+    peer = repo.parent / "peer"
+    git(repo, "worktree", "add", "-q", "-b", "peer", str(peer), "main")
+    if change == "locked-deleted":
+        git(repo, "worktree", "lock", str(peer))
+    common = repo / ".git"
+    first = worktree_gc._live_peer_branches(wt, common)
+    assert first == {"refs/heads/main", "refs/heads/peer"}
+    listing = git(repo, "worktree", "list", "--porcelain")
+    if change == "switch":
+        git(peer, "switch", "-q", "-c", "other")
+    elif change == "detach":
+        git(peer, "switch", "-q", "--detach")
+    else:
+        shutil.rmtree(peer)
+        if change == "other-repository":
+            peer.mkdir()
+            git(peer, "init", "-q", "-b", "peer")
+        # Git's listing cannot show either change; the stamp and is_dir must.
+        assert git(repo, "worktree", "list", "--porcelain") == listing
+    expected = {"refs/heads/main"} | (
+        {"refs/heads/other"} if change == "switch" else set()
+    )
+    assert worktree_gc._live_peer_branches(wt, common) == expected
+
+
+def test_peer_replaced_after_audit_holds_removal(repo: Path) -> None:
+    """The removal veto, which runs after the audit, sees a peer the audit confirmed."""
+    wt = lane(repo)
+    peer = repo.parent / "peer"
+    git(repo, "worktree", "add", "-q", "-b", "peer", str(peer), "main")
+    (peer / "file").write_text("peer's unique stash\n")
+    git(peer, "stash", "push", "-m", "peer checkpoint")
+    candidate = row(repo, wt)
+    assert candidate.classify() == "landed", candidate.hold_reason
+    listing = git(repo, "worktree", "list", "--porcelain")
+    shutil.rmtree(peer)
+    peer.mkdir()
+    git(peer, "init", "-q", "-b", "peer")
+    assert git(repo, "worktree", "list", "--porcelain") == listing
+    reason = worktree_gc.removal_hold(candidate)
+    assert reason and "no different live worktree for refs/heads/peer" in reason
+
+
 def test_unattributable_stash_holds(repo: Path) -> None:
     wt = lane(repo)
     stash = git(wt, "stash", "create")
