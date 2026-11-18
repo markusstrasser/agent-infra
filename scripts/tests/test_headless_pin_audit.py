@@ -53,7 +53,7 @@ def test_shell_launch_and_expanded_array(tmp_path: Path) -> None:
 
 def test_quoted_mention_and_waiver_are_skipped(tmp_path: Path) -> None:
     text = (
-        'echo "use codex exec -m gpt-6-astra instead"\n'
+        'echo "use codex exec -m gpt-6.2-astra instead"\n'
         'claude -p "$prompt"  # headless-pin: ok (fixture)\n'
     )
     assert problems(tmp_path, "x.sh", text) == []

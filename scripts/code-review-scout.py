@@ -2,10 +2,10 @@
 """Continuous code review scout — dispatches code chunks to local CLI reviewers.
 
 Groups files by directory, keeps each batch under CLI context limits (~40KB),
-dispatches to codex (GPT-6 Astra low, default) or gemini via llmx,
+dispatches to codex (GPT-6.2 Astra low, default) or gemini via llmx,
 writes structured findings to artifacts/code-review/{project}/{date}.jsonl.
 
-Transport probe (no LLM call): `llmx chat --dry-run --subscription -m gpt-6-astra`.
+Transport probe (no LLM call): `llmx chat --dry-run --subscription -m gpt-6.2-astra`.
 Composer 2.5 retired 2026-10-07 (operator: outdated); the cursor provider is gone.
 See `decisions/2026-06-15-llmx-refactor-dispatch-layer.md` for subscription/API policy.
 
@@ -172,21 +172,21 @@ PROVIDERS = {
     },
     "openai": {
         # --subscription = codex-cli ($0); bare -p openai billed the metered API.
-        "model_flag": "--subscription -m gpt-6-astra",
+        "model_flag": "--subscription -m gpt-6.2-astra",
         # Astra low: operator-chosen scout tier when Composer retired (2026-10-07).
         "extra": "--reasoning-effort low --timeout 180",
         "name": "gpt",
     },
     "sol": {
         # Fallback when Astra's Codex plan limit binds (llmx exit 6); not in --both/--all-providers.
-        "model_flag": "--subscription -m gpt-6.1-sol",
+        "model_flag": "--subscription -m gpt-6.2-sol",
         "extra": "--reasoning-effort high --timeout 300",
         "name": "sol",
     },
     "sol-api": {
-        # Metered OpenAI API (gpt-6.1-sol, $2/$10 per M tokens): the fallback when both
+        # Metered OpenAI API (gpt-6.2-sol, $2/$10 per M tokens): the fallback when both
         # Codex models return llmx exit 6 (plan exhausted). Not in --both/--all-providers.
-        "model_flag": "--auth api -m gpt-6.1-sol",
+        "model_flag": "--auth api -m gpt-6.2-sol",
         "extra": "--reasoning-effort high --timeout 300",
         "name": "sol-api",
     },
@@ -528,7 +528,7 @@ def main():
         "--provider",
         default="openai",
         choices=list(PROVIDERS.keys()),
-        help="LLM provider (openai=gpt-6-astra low, sol=gpt-6.1-sol high fallback, google=gemini)",
+        help="LLM provider (openai=gpt-6.2-astra low, sol=gpt-6.2-sol high fallback, google=gemini)",
     )
     parser.add_argument(
         "--both",

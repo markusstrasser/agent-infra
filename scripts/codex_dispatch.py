@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_MODEL = "gpt-6-astra"
+DEFAULT_MODEL = "gpt-6.2-astra"
 # Named on every launch: without it codex runs at the effort saved in ~/.codex/config.toml.
 DEFAULT_EFFORT = "high"
 MAX_PARALLEL_MCP = 4

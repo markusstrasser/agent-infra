@@ -671,7 +671,7 @@ def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str,
 
 
 # The Codex mutator's model when the experiment names none. Always sent, so ~/.codex/config.toml never picks it.
-CODEX_MUTATOR_MODEL = "gpt-6-astra"
+CODEX_MUTATOR_MODEL = "gpt-6.2-astra"
 
 
 def _run_mutator_codex(config: dict, worktree: Path, prompt: str) -> tuple[str, float]:

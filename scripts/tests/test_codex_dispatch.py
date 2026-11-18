@@ -27,19 +27,19 @@ def test_dispatch_preserves_project_model_and_output(monkeypatch, tmp_path: Path
     with monkeypatch.context() as patch:
         patch.setattr(codex_dispatch.subprocess, "Popen", capture)
         result = codex_dispatch.dispatch(
-            [{"name": "bounded", "prompt": "Review this", "model": "gpt-6-astra"}],
+            [{"name": "bounded", "prompt": "Review this", "model": "gpt-6.2-astra"}],
             tmp_path / "reports", project=str(tmp_path),
         )
     command = commands[0]
     assert command[command.index("-C") + 1] == str(tmp_path)
-    assert command[command.index("-m") + 1] == "gpt-6-astra"
+    assert command[command.index("-m") + 1] == "gpt-6.2-astra"
     assert f'model_reasoning_effort="{codex_dispatch.DEFAULT_EFFORT}"' in command
     assert command[command.index("-o") + 1] == result[0]["output_file"]
     assert "Review this" in command
     check_codex_arguments(command)
 
 
-@pytest.mark.parametrize("model", [None, "gpt-6-astra"])
+@pytest.mark.parametrize("model", [None, "gpt-6.2-astra"])
 def test_mutator_preserves_worktree_and_optional_model(monkeypatch, tmp_path: Path, model) -> None:
     calls = []
     def capture(command, **kwargs):

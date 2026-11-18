@@ -12,7 +12,7 @@ Backends (read-only enforcement is structural, not prompt-trusted):
            --scout-model with an exact live Cursor slug, e.g.
            grok-4.7-high (4.7 carries no cursor- prefix; cursor-grok-4.6-high
            still does). Bare grok-4.7 (no effort suffix) is Grok Build/xAI, not Cursor
-  codex  — `codex exec -s read-only` (sandbox), config-default model (gpt-6-astra),
+  codex  — `codex exec -s read-only` (sandbox), config-default model (gpt-6.2-astra),
            effort defaults to `medium` (user-config xhigh blows scout timeouts)
   claude — `claude -p` headless: Write/Edit/arbitrary-Bash auto-DENIED in -p
            (no interactive prompt), only a curated read-only Bash allowlist is
