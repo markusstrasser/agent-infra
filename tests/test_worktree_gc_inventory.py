@@ -886,6 +886,18 @@ def test_unrestorable_object_state_holds(repo: Path, state: str) -> None:
         os.mkfifo(wt / "special")
     result = worktree_gc.archive_worktree(row(repo, wt))
     assert not result.ok and wt.exists(), result.reason
+    # A held attempt leaves no partial archive under the archive's name for a restore to pick:
+    # its files move to <name>.held with HELD.txt, or it wrote nothing and leaves nothing.
+    day = worktree_gc.ARCHIVE_ROOT / "repo"
+    restorable = [
+        restore.parent
+        for restore in day.glob("*/*/RESTORE.md")
+        if not (restore.parent / "HELD.txt").is_file()
+    ]
+    assert not restorable, restorable
+    if result.dir.exists():
+        assert result.dir.name.endswith(".held"), result.dir
+        assert result.reason in (result.dir / "HELD.txt").read_text()
 
 
 @pytest.mark.parametrize("ref", ["refs/custom/snapshot", "refs/notes/stage-currency"])

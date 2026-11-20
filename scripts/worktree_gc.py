@@ -3767,16 +3767,54 @@ def _archive_index_tree(
 def archive_worktree(
     row: WorktreeRow, now: float | None = None, root: Path | None = None
 ) -> ArchiveResult:
-    """Write a restorable archive of ``row`` and self-check it. Never removes.
+    """Write a restorable archive of ``row`` and self-check it. Never removes the worktree.
 
-    Preserve all working bytes and rooted index objects; uncovered state HOLDs.
+    Preserve all working bytes and rooted index objects; uncovered state HOLDs. A held or
+    failed attempt moves its partial directory to ``<name>.held`` with HELD.txt (see
+    _mark_held_attempt), and ``res.dir`` names it.
     """
     now = time.time() if now is None else now
     root = ARCHIVE_ROOT if root is None else root
-    wt = row.path
     day = time.strftime("%Y-%m-%d", time.localtime(now))
     name = _archive_name(row)
     dest = _fresh_dir(root / row.repo / day / name)
+    try:
+        res = _archive_worktree_into(row, dest, name, day, now)
+    except BaseException as error:
+        _mark_held_attempt(dest, f"{type(error).__name__}: {error}")
+        raise
+    if not res.ok:
+        res.dir = _mark_held_attempt(dest, res.reason)
+    return res
+
+
+def _mark_held_attempt(dest: Path, reason: str) -> Path:
+    """Move a held attempt's directory out of the archive's name; return where it went.
+
+    Its files stay as evidence of what the attempt captured, but under the archive's own
+    name its RESTORE.md read as restorable: genomics 2026-11-20, three intent-to-add holds
+    left duffy-null/ (RESTORE.md, no evidence manifest) beside the retried duffy-null-2/.
+    An attempt that held before writing anything leaves nothing.
+    """
+    if not dest.is_dir():
+        return dest
+    if not any(dest.iterdir()):
+        dest.rmdir()
+        return dest
+    held = _fresh_dir(dest.with_name(dest.name + ".held"))
+    held.rmdir()  # _fresh_dir reserved a unique name; rename needs it absent
+    dest.rename(held)
+    (held / "HELD.txt").write_text(
+        f"NOT RESTORABLE: this archive attempt held.\n{reason}\n"
+    )
+    return held
+
+
+def _archive_worktree_into(
+    row: WorktreeRow, dest: Path, name: str, day: str, now: float
+) -> ArchiveResult:
+    """archive_worktree's body: write the archive of ``row`` into the fresh ``dest``."""
+    wt = row.path
     blocked = _worktree_state_hold(wt, pins_head=True, archives_evidence=True)
     if blocked:
         return ArchiveResult(dir=dest, ok=False, reason=blocked)
