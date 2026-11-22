@@ -21,18 +21,27 @@ from pathlib import Path
 # Stable content markers — phrases that anchor known prompt families across
 # versions. Add markers when new built-ins appear; removal of a marker's block
 # from the output IS the signal that the vendor dropped/renamed the prompt.
+# Retired anchors (the vendor reworded the prompt; a successor anchor below
+# tracks the same family). Kept out of MARKERS so the MISSING list only names
+# new losses: these four sat there from 2.1.223/234/246 to 2.1.330 unread.
+#   "Review the current diff for correctness bugs"  gone 2.1.223 -> the two
+#       code-review anchors below
+#   "// code-review: Scope"                          gone 2.1.234 (no longer a
+#       workflow script)
+#   "Verification is runtime observation",
+#   "The verdict is table stakes"                    gone 2.1.246 -> the
+#       verify-skill description anchor below
 MARKERS = [
-    b"Review the current diff for correctness bugs",
+    b"Flag runtime-correctness bugs visible from the hunk alone",
+    b"You are reviewing for **correctness bugs**",
+    b"Verify that a code change actually does what it's supposed to",
     b"You are reviewing for **recall**",
     b"You are reviewing for **precision**",
     b"REFUTED** only when constructible from the code",
     b"Phase 2 \\u2014 Verify",
     b"Phase 3 \\u2014 Sweep for gaps",
-    b"Verification is runtime observation",
-    b"The verdict is table stakes",
     b"diagnose frozen/slow Claude Code sessions",
     b"Constructing a Hook (with verification)",
-    b"// code-review: Scope",
     b"// deep-research: Scope",
     b"Adversarial Claim Verifier",
     b"cleanup agents in parallel",
