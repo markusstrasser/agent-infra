@@ -9,7 +9,7 @@ dependencies = [
     "duckdb>=2.0",
     "exa-py>=2.6.1",
     "fastmcp>=3.4.2,<4.0",
-    "google-genai>=2.8.0",
+    "google-genai>=2.8.0,<3",  # 3.0 defaults to the v1 API (no caches, some -preview ids missing); lift after pinning api_version
     "inspect-ai>=0.3.0",
     "llmx",
     "openai>=3.19.0",

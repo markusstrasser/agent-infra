@@ -54,7 +54,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=2.0" },
     { name = "exa-py", specifier = ">=2.6.1" },
     { name = "fastmcp", specifier = ">=3.4.2,<4.0" },
-    { name = "google-genai", specifier = ">=2.8.0" },
+    { name = "google-genai", specifier = ">=2.8.0,<3" },
     { name = "inspect-ai", specifier = ">=0.3.0" },
     { name = "llmx", editable = "../llmx" },
     { name = "openai", specifier = ">=3.19.0" },
@@ -1903,7 +1903,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.1.7" },
-    { name = "google-genai", specifier = ">=2.7.0" },
+    { name = "google-genai", specifier = ">=2.7.0,<3" },
     { name = "openai", specifier = ">=3.46.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
