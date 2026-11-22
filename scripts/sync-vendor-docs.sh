@@ -57,7 +57,7 @@ fetch_if_stale "anthropic-sdk" \
 
 # ── Claude Agent SDK ──
 fetch_if_stale "claude-agent-sdk" \
-    "https://pypi.org/pypi/claude-code-sdk/json"                        \
+    "https://pypi.org/pypi/claude-agent-sdk/json"                       \
     "claude-agent-sdk-pypi.json"
 
 # ── OpenAI SDK + Codex CLI ──
