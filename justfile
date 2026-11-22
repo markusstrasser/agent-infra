@@ -1144,7 +1144,9 @@ freshness:
     printf "  %-20s %-16s %5s  %5s  %s\n" "source" "last" "age" "tgt" "status"
     row "vendor-docs"       "docs/vendor/*.json"               2
     row "binary-extract"    "research/binary-extracts/*.md"    7
-    row "trending-scout"    "research/trending-scout-*.md"     2
+    # A vendor-delta memo carries the product/tool scout too, so it counts here
+    # (the 10-21 delta left this row DUE at 67d because the glob missed it).
+    row "trending-scout"    "research/trending-scout-*.md research/vendor-delta-*.md" 2
     row "agent-infra-sweep" "research/*sweep*.md"              3
 
 # ── Git ────────────────────────────────────────────────────────────
