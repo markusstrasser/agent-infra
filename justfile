@@ -864,76 +864,10 @@ session-compact id="":
     env -u ANTHROPIC_API_KEY claude -p -r "$ID" --effort "$EFFORT" --setting-sources user "/compact"
     echo "compacted: $ID (takes effect on next resume)"
 
-# Arm + launch an overnight /goal session — THE per-session switch (like --effort):
-# autoCompactWindow is set via env for THIS launch only, nothing repo-wide changes.
-# ritual = wrap-up threshold (Stop hook fires the RSI/checkpoint ritual);
-# window = configured auto-compact window (floor 80000). The binary's EFFECTIVE
-# trigger fires ~26K BELOW the window (output reserve; observed pre=473,991 on
-# window=500000, arc-agi 182fba14) — keep ritual >=60K under the window so a fat
-# turn can't cross both before a Stop. Window is stamped as the marker's 3rd
-# token so resume drivers (goal-loop) can restore the env — a plain resume
-# otherwise reverts to the model-default window and auto-compact silently stops
-# (observed: same session rode to 567K, manual compacts only).
-# Give the session your /goal once it opens. Night runs unattended:
-# ritual at ~ritual tokens -> native compact at ~window -> continuation re-kick
-# (Stop hook, max 100) until .claude/goal-done / .claude/goal-blocked (HUMAN.md).
-# Disarm anytime: rm .claude/goal-run. Works in ANY repo (hooks are global,
-# marker-gated, and session-owned: the marker's 2nd token = this session's id,
-# so peer sessions in the same repo are never controlled; markers are per-repo
-# so concurrent goal-nights across repos are independent).
-[group('sessions')]
-goal-night ritual="420000" window="500000" *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    case "{{ritual}}{{window}}" in *[!0-9]*) echo "goal-night: ritual/window must be integer token counts (got '{{ritual}}' '{{window}}')" >&2; exit 2;; esac
-    [ "{{window}}" -ge 80000 ] || { echo "goal-night: window {{window}} below the binary's 80000 floor" >&2; exit 2; }
-    [ "{{ritual}}" -lt "{{window}}" ] || { echo "goal-night: ritual ({{ritual}}) must be below window ({{window}}) so the wrap-up precedes the compact" >&2; exit 2; }
-    cd "{{invocation_directory()}}"
-    mkdir -p .claude
-    SID=$(uuidgen | tr 'A-Z' 'a-z')
-    printf '%s %s %s\n' "{{ritual}}" "$SID" "{{window}}" > .claude/goal-run
-    # Clear ALL run-scoped goal state. Anything the Stop/compact hooks read as a
-    # "already did this once this run" suppression flag MUST be here, or the guard
-    # silently dies from the second run onward: arc-agi carried goal-done-challenged
-    # + goal-done-debt-challenged from 2026-07-12 into the run armed 07-13, so both
-    # premature-stop challenges were disarmed for every later run (found 2026-07-25).
-    # NOT cleared: .claude/goal-deliverable — operator-armed config, not run state.
-    # Drift-tested by skills/hooks/test_goal_night_controller.py::TestMarkerClearList.
-    rm -f .claude/goal-done .claude/goal-blocked .claude/goal-wrapup-fired .claude/goal-compact-blocks .claude/goal-continues .claude/goal-unstarted-warned .claude/goal-done-challenged .claude/goal-done-debt-challenged .claude/goal-quiet
-    echo "goal-run armed: ritual@{{ritual}} window@{{window}} owner=$SID — give the session your /goal" >&2
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW={{window}} exec "$HOME/Projects/agent-infra/scripts/claude-launch.sh" --session-id "$SID" {{args}}
-
-# Dumb resume-loop driver for overnight goal runs. The SESSION holds the goal and
-# all judgment; this loop only re-wakes it. Start the goal session first (any mode),
-# then: just goal-loop <session-id> [claude flags, e.g. --permission-mode acceptEdits].
-# Episode contract (the agent's side): work; at wrap-up time run the session-end
-# ritual (/rsi, docs, .claude/checkpoint.md), self-compact via `just session-compact`
-# as the LAST tool call, end the turn. Goal fully done+verified -> create
-# .claude/goal-done to stop the loop. Between episodes no process holds memory,
-# so the self-compact lands cleanly on the next resume.
-[group('sessions')]
-goal-loop id *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd "{{invocation_directory()}}"
-    # Restore the goal-night auto-compact window (marker 3rd token) — env is
-    # launch-scoped, so a bare resume reverts to the model-default window and
-    # native auto-compact silently stops firing.
-    WINDOW=$(awk 'NR==1 {print $3}' .claude/goal-run 2>/dev/null || true)
-    case "$WINDOW" in ''|*[!0-9]*) WINDOW="" ;; esac
-    # The session's own effort, read once: every episode runs at it, whatever /effort saves meanwhile.
-    EFFORT=$(just -f "{{justfile()}}" _session-effort "{{id}}")
-    for i in $(seq 1 48); do
-      if [ -f .claude/goal-done ]; then echo "goal-done marker found after $((i-1)) episode(s)"; exit 0; fi
-      echo "── episode $i ──"
-      # Retry watchdog: wait out a 5 h usage reset or 529s in place; caps because CC defaults are unlimited.
-      env -u ANTHROPIC_API_KEY ${WINDOW:+CLAUDE_CODE_AUTO_COMPACT_WINDOW=$WINDOW} CLAUDE_CODE_RETRY_WATCHDOG=1 \
-        CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=21600000 CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=7200000 \
-        CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS=900000 claude -p -r "{{id}}" --effort "$EFFORT" --setting-sources user --permission-prompts none {{args}} \
-        "Continue the goal (episode $i). If history was compacted, re-orient from .claude/checkpoint.md before acting. End this episode by either (a) wrap-up ritual + 'just -f ~/Projects/agent-infra/justfile session-compact' as your last tool call, or (b) if the goal is fully done and verified, creating .claude/goal-done."
-    done
-    echo "episode cap (48) reached without goal-done"; exit 1
-
+# Overnight goal runs use native /goal (the goal-night/goal-loop driver and its hooks were
+# removed 2026-11-23): claude -p --model <m> --effort <e> --max-turns <n> "/goal <condition that
+# asks for shown evidence>" with CLAUDE_CODE_RETRY_WATCHDOG=1 to wait out a usage reset.
+# Probes and limits: research/vendor-delta-2026-11-23-agent-sweep.md (addendum).
 
 # Run a named analytical query (omit name to list available)
 [group('sessions')]

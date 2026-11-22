@@ -219,3 +219,15 @@ Docs versus changelog: the docs still say recurring tasks "expire 7 days after c
 **Proposed removal, not executed.** Once a `/goal` run has crossed one auto-compaction cleanly: delete `goal-night`, `goal-loop` and their marker handling from `justfile`; unwire and delete `stop-goal-wrapup.py` and `precompact-goal-guard.py` with their tests (`test_goal_night_controller.py`); drop `mods/tick` from `claude-launch.sh`; cut the goal-run paragraphs from `wakeup-cadence.md` and the `compact-is-headless-scriptable` memory; remove the stale `genomics/.claude/goal-run` marker (dated Jul 27). The two hooks are wired globally, so this is a shared-hook change. It was not done tonight because the compaction case, which is what those hooks exist for, is unverified, and the session was at its own compaction boundary.
 
 Verification command for the open case, to run in any repo: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 CLAUDE_CODE_RETRY_WATCHDOG=1 claude -p --max-turns 200 "/goal <a task large enough to pass 100K tokens, with a checkable end state>"`, then check the transcript for a compaction followed by further goal turns.
+
+### Outcome, same night
+
+The compaction case passed: a headless `/goal` with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000` ran 61 turns, crossed 16 auto compactions (`compact_boundary` rows, trigger `auto`, in transcript `9c807908`) and finished its 8-file task (rc 0, 8,485 output tokens, 1.35M cache-read and 0.86M cache-write tokens on Sonnet at low effort) [DATA].
+
+Removed on that evidence: `stop-goal-wrapup.py`, `precompact-goal-guard.py`, `postcompact-goal-rearm.sh` and `test_goal_night_controller.py` (skills@727c0a2), their global wiring (~/.claude@2444bf7), and the `goal-night` and `goal-loop` recipes (this commit). `stop-context-wrapup.py` lost its goal-run skip and now prompts every session before compaction. Checks: `test_stop_context_wrapup.py` 16 passed, `test_precompact_instructions.py` 10/10, `just hooks-smoke` pass=312.
+
+What native `/goal` does not give, and the removed hooks did: a stop condition checked against a file or command (the judge reads only the conversation), the zero-progress warning, and the challenge to an early "done". The two probes show `/goal` keeps going; they do not show it stops at the right time. A goal whose false "done" would be costly should name evidence the agent must show in the conversation, or carry its own small Stop hook. The deleted controller is in git history if a run needs that back.
+
+Kept, against the earlier proposal: `mods/tick`. Its only stated reason is the "~15 routines / 24h / account" quota in `wakeup-cadence.md`. The docs don't mention such a quota, but I did not trace where the number came from, and one call in 45 days is not evidence the limit is unreal. The stale `genomics/.claude/goal-run` marker (Jul 27) is now inert and was left in place.
+
+Unrelated failures seen in `just smoke`, not caused by this change: genomics retired `session-start-test-suite.sh` on 2026-11-18 and its `.codex/hooks.json` mirror still calls it (`codex hook compat` fail=1, `codex parity` 1 file out of sync). `codex_parity_sync.py` run for genomics would regenerate it.
