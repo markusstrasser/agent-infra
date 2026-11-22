@@ -1148,6 +1148,12 @@ freshness:
     # (the 10-21 delta left this row DUE at 67d because the glob missed it).
     row "trending-scout"    "research/trending-scout-*.md research/vendor-delta-*.md" 2
     row "agent-infra-sweep" "research/*sweep*.md"              3
+    # A marker the extractor no longer finds means a vendor prompt family went
+    # untracked; four sat unread inside the extract files for ~85 releases.
+    latest_extract=$(ls research/binary-extracts/2.*.md 2>/dev/null | sort -t. -k3 -n | tail -1)
+    if [ -n "$latest_extract" ] && /usr/bin/grep -a -q 'MISSING MARKERS' "$latest_extract"; then
+      echo "  ! binary-extract: $(basename "$latest_extract") lists missing markers — re-anchor scripts/binary_skills_extract.py"
+    fi
 
 # ── Git ────────────────────────────────────────────────────────────
 
