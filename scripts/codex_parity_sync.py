@@ -107,15 +107,6 @@ LOCAL_PROJECT_MCP = {
                 "PARALLEL_API_KEY": "${PARALLEL_API_KEY}",
             },
         },
-        "perplexity": {
-            "command": "npx",
-            "args": ["-y", "@perplexity-ai/mcp-server"],
-            "startup_timeout_sec": 30.0,
-            "tool_timeout_sec": 300,
-            "env": {
-                "PERPLEXITY_API_KEY": "${PERPLEXITY_API_KEY}",
-            },
-        },
     },
 }
 
