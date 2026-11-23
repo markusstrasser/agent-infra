@@ -227,5 +227,5 @@ else:
     lines.append("Run: /bio-verify " + rel_path)
 
 msg = "\\n".join(lines)
-print(json.dumps({"additionalContext": msg}))
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
 PYTHON

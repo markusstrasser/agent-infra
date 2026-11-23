@@ -250,7 +250,9 @@ def main() -> int:
         "THE TURN IS CORRECT — a dead background job is not a reason to stay in the "
         "turn or to keep polling.",
     ]
-    print("\n".join(lines), file=sys.stderr)
+    # As Stop context, which continues the turn once (stop_hook_active ends the loop). On stderr
+    # with exit 0 the model never saw this; 87 such notes in the 30 days to 2026-11-23.
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "\n".join(lines)}}))
     return 0
 
 
