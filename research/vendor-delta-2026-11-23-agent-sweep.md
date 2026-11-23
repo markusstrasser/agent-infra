@@ -351,3 +351,14 @@ Left as they are: `stop-notify.sh` writes "/dev/tty: Device not configured" to s
 **Also converted:** the inline MEMORY.md length warning in `~/.claude/settings.json` (PostToolUse stderr, 4 in 30 days). `stop-notify.sh` no longer prints "/dev/tty: Device not configured" (the redirect failed before `2>/dev/null` applied); that file is untracked in `~/.claude`. Not touched: three tracebacks each from `posttool-bash-credit.sh` and `pretool-bash-snapshot.sh` in 30 days, whose text the inventory truncated.
 
 **Backtest check, restated.** The lock is not written by `create`. `ensure_session_lock` writes it on `sources`, `query`, `substacks` or `predict` for a scenario whose cutoff is today or later. Re-run on those subcommands: 0 calls in the 210 Claude transcripts (2026-05-25 on); the matches in one Codex rollout and two Cursor transcripts are plan and docstring text. So the claim is: no evidence of a forward backtest in transcripts from 2026-05-25 on, and no record at all for 2026-02-26 to 2026-05-24. The empty `datasets/backtests/` adds little: it is a symlink onto the external volume that has lost folders. Intel's own rules already class `tools/backtest.py` as `sandbox_backtest`, "historical scenario exercise only", non-evidentiary, which bounds what could rest on an old result.
+
+## Addendum 2026-11-23 22:25 CST: what a hook sees for a read made inside a script
+
+Probed in session 42b2ce11 on 2.1.330 with a sentinel path and a temporary dump in `pretool-universal-dispatch.py` (removed after the run) [DATA].
+
+- Every in-script call arrives as an ordinary PreToolUse envelope whose `tool_use_id` starts with `repl_`. No other field marks it; `agent_id` is absent.
+- `file(p).text()` and `tools.Read({file_path})` are a Read with no offset or limit.
+- `file(p).exists()` is a Read with `offset: 0, limit: 1`, for a missing file too. A wait loop around it is one Read per poll.
+- `file(p).slice(1, 1)` is a Read with `offset: 1, limit: 1`.
+
+Consequence for our hooks: a read tracker cannot assume the content reached the model, since a script's read lands in a variable. The duplicate-read hooks now skip the existence probe and count only full reads since the file last changed (skills@fe31cf3, 14e25c9, e8812ea). Two sessions had drawn 115 and 99 duplicate-read warnings on one lane marker each from such wait loops.
