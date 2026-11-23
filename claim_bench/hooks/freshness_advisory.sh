@@ -226,6 +226,6 @@ if has_blocks:
 else:
     lines.append("Run: /bio-verify " + rel_path)
 
-msg = "\\n".join(lines)
+msg = "\n".join(lines)
 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
 PYTHON
