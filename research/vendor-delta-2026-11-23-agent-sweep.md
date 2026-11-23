@@ -265,3 +265,28 @@ Trigger: an X thread recycling Anthropic's "Code execution with MCP" and "Advanc
 Code Mode starts 2k to 16k tokens lower. The posts' 150k → 2k case does not exist here: MCP tool search has deferred schemas since 2.1.7 and we run three MCP servers. Samples are small and SessionStart hook text varies by session. Reasoning and output tokens per task are not measured: no matched task pair exists, so whether fewer model round-trips lowers total cost is open.
 
 **Inheritance.** `lane` strips session variables with `env -u` but not this one, so a `claude` worker started from a Code Mode session runs in Code Mode unpinned; `bgrun` uses `env -i` and does not. Not fixed here.
+
+## Follow-up 2026-11-23 16:40 CST: remaining hook paths, and what was fixed
+
+Operator decision the same day: Code Mode stays on for interactive sessions. Probes below ran in session 42b2ce11 on 2.1.330 [DATA]. They replace the "not probed" and "looks lost" rows of the table above.
+
+| Path | Probe | Result |
+|---|---|---|
+| Write and Edit deny (`pretool-raw-openai-guard.sh`) | `write()` and `edit()` of a scratch `.py` containing a raw OpenAI SDK call | Both refused; the file was not written |
+| Hooks on MCP calls | `touch /tmp/claude-hook-envelope-probe`, then `tools.mcp__exa__web_search_exa` from a script | `pretool-universal-dispatch.py` ran with `tool_name=mcp__exa__web_search_exa` and an `mcp_server` key; Bash and Read envelopes carry the same keys as in classic sessions |
+| Advisory text, `hookSpecificOutput.additionalContext` | `mcp__exa__web_search_advanced_exa` without `contextMaxCharacters` | Delivered (`hook_additional_context` attachment), but only after the whole script ended |
+| Advisory text, top-level `{"additionalContext": …}` | `echo "modal run x.py"`; four identical Reads | Not delivered. Not a Code Mode effect: classic transcripts hold the same output as a `hook_success` attachment and never as `hook_additional_context` (0 delivered across all transcripts for the dup-read text) |
+| Hook that crashes or times out | not probed | CL:255 gives the same fail-open behaviour classic sessions have |
+
+Reading: every blocking guard tested holds inside a script. A warning reaches the model after the script that triggered it, so it cannot steer the later calls of that script; a warning that must change behaviour mid-task has to be a block.
+
+**Two defects found on the way; neither is caused by Code Mode.** Both are logged in `improvement-log.md` (2026-11-23) and not fixed, because each fix turns dormant guards on in every project.
+
+1. Server-prefix matchers match no tool. The hooks docs (`https://code.claude.com/docs/en/hooks.md`, fetched today) say a matcher made only of letters, digits, `_`, `-`, spaces, `,` and `|` is a list of exact names, and "a matcher like `mcp__memory` or `mcp__brave-search` … matches no tool". The global group `mcp__exa|mcp__research|…|WebSearch|WebFetch` therefore runs `pretool-research-skill-gate.py`, `pretool-search-burst.sh` and `pretool-consensus-search.sh` on WebSearch and WebFetch only. Probe: two headless runs (`claude -p --model haiku --effort low`, one classic, one Code Mode) each made one Exa call and neither created `/tmp/claude-search-burst-<pid>`. Same shape in intel (`backtest_guard.sh`) and personal (`epistemics-remind.sh`).
+2. About 25 hooks under `skills/hooks` print top-level `additionalContext` (count of `additionalContext` exceeds count of `hookSpecificOutput` in the file), so their advice never reaches the model.
+
+**Fixed:** `lane` strips the variable and sets it only for `LANE_CLAUDE_CODE_MODE=1`, recorded as a worker setting (skills@3d87d53); llmx's claude-cli transport strips it (llmx@54a1255); the dup-read block states its reason on stderr, where it had arrived as "No stderr output" (skills@85d98d1). Still inheriting the caller's mode: the `claude -p` launches in this repo's justfile, `scout_backends.py`, `reflect.py` and `autoresearch.py`.
+
+**Token cost of the two headless runs** (same prompt, 3 turns, n=1 each): classic 54,531 cache-write, 106,496 cache-read, 251 output, $0.0121; Code Mode 44,820 cache-write, 116,118 cache-read, 272 output, $0.0103. Thinking tokens are not broken out in `--output-format json` usage.
+
+Source check: Exa returns `anthropic.com/research/code-execution-with-mcp` dated 2025-11-04. The "Advanced tool use" post's date stays unverified.

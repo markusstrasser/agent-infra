@@ -19,6 +19,20 @@ Source: `/session-analyst` skill analyzing transcripts from `~/.claude/projects/
 > Session-analyst / `/observe` retro write behavioral findings as `[obs]`, never `[ ]`.
 > Backfill of the pre-2026-06-08 log: `scripts/reclassify_improvement_log.py`.
 
+### [2026-11-23] [ ] Server-prefix hook matchers match no tool — three research gates dormant on MCP searches
+- **What:** a matcher of exact-match characters only is a list of exact tool names, so `mcp__exa`, `mcp__research`, `mcp__brave-search`, `mcp__perplexity`, `mcp__firecrawl`, `mcp__scite`, `mcp__parallel` (global PreToolUse group), `mcp__exa|mcp__duckdb` (intel `backtest_guard.sh`) and `mcp__exa|mcp__brave-search|mcp__perplexity` (personal `epistemics-remind.sh`) never match. `pretool-research-skill-gate.py`, `pretool-search-burst.sh` and `pretool-consensus-search.sh` fire on WebSearch and WebFetch only.
+- **Evidence:** hooks docs ("a matcher like `mcp__memory` … matches no tool"); two headless runs each made one Exa call and neither created `/tmp/claude-search-burst-<pid>`. Details and probes: `research/vendor-delta-2026-11-23-agent-sweep.md`, follow-up of 2026-11-23.
+- **Proposed fix:** write each prefix as `mcp__<server>__.*`; add a doctor check that flags an exact-name matcher alternative of the form `mcp__<server>`. Before enabling, give `search-burst` a reset that an agent reading results inline can reach: its reset arms are tools this matcher group never sees (Read, Grep), so the 30-search block would not clear.
+- **Why not fixed now:** it switches blocking gates on in every project at once (hard limit 4); operator call.
+- **Status:** [ ] open
+
+### [2026-11-23] [ ] About 25 shared hooks print top-level additionalContext, which Claude Code does not deliver
+- **What:** `additionalContext` is read only inside `hookSpecificOutput`. Hooks that print `{"additionalContext": …}` exit 0 and their text lands in the transcript as `hook_success` stdout, never in the model's context. Examples: `pretool-modal-run-detach-nudge.sh`, `posttool-dup-read.sh`, the warn path of `pretool-universal-dispatch.py`.
+- **Evidence:** in session 42b2ce11 the Exa guard (`hookSpecificOutput` form) was delivered and the modal nudge and the 4x dup-read warning were not, though both logged triggers; across all transcripts the dup-read text appears 0 times as `hook_additional_context`. Sweep: files under `skills/hooks` where the count of `additionalContext` exceeds the count of `hookSpecificOutput`.
+- **Proposed fix:** one emit helper per language that prints the `hookSpecificOutput` form with the event name; migrate every emitter; extend `lint_hook_input_contract.py` to reject the top-level form.
+- **Why not fixed now:** about 25 advisories would start reaching models in every project with no measured rate; operator call on doing it in one step or by batch.
+- **Status:** [ ] open
+
 ### [2026-07-21] [x] SHIP: sessionstart-recent-deliverables SHADOW scaffold (advisory held)
 - **What:** `skills/hooks/sessionstart-recent-deliverables.py` — git-log path filter + audit/debug fallback; `RECENT_DELIVERABLES_MODE=shadow` logs to `~/.claude/sessionstart-recent-deliverables-shadow.jsonl`; advisory inject held until ≥2026-07-24 ablation close. **Not wired** into global settings (propose when graduating).
 - **Probe:** agent-infra cwd → 5 `docs/audit/*` paths logged.
