@@ -45,3 +45,21 @@ Historical (2026-04-05): Agent-Infra 18.7K / Selve 21K / Genomics 32.9K tokens a
 The whole change is global rules (always, 8 files): 4,643 → 4,153. Dates, prices and measurements moved from `llmx-routing.md` and `wakeup-cadence.md` to `~/.claude/references/*-evidence.md`. Dead tool names and one expired plan pointer were fixed in intel, genomics and agent-infra at no measurable size.
 
 What remains is mostly judgment content, which this tranche did not touch: intel's path-scoped rules are 78K tokens across 40 files, and its always-loaded set carries a 6.3K CLAUDE.md, 4.8K of overviews and 2.8K of `stance-stability.md`; genomics always loads a 4.5K veto index and a 4.5K MEMORY.md.
+
+## 2026-11-23: second tranche, agent scaffolding only (tokens)
+
+Scope set by the operator: agent and coding scaffolding older than three months or unused; domain rules and skills are out of scope (a skill unused because its project was idle is no evidence against it).
+
+| Project | Always loaded | Max loaded before | After |
+|---|---|---|---|
+| agent-infra | 18,208 | 28,968 | 29,020 |
+| genomics | 24,794 | 49,038 | 49,038 |
+| intel | 29,083 | 109,494 | 105,744 |
+
+Always-loaded did not move; this tranche cut per-call and on-edit cost instead.
+
+- `worktree-cd-guard` note: once per session and target, then every 30 minutes (skills@93e92cc). It was sent 25,059 times in 90 days (`~/.claude/hook-triggers.jsonl`), about 60 tokens each, to sessions that prefix every command with the same `cd`. The subshell rewrite still happens on every call.
+- intel `llm-discipline-audit.md` 19,825 → 7,004 bytes and `subagent-skeleton-first.md` 10,419 → 8,181 bytes; the audit log and incident history moved verbatim to intel `docs/rules/_registry/` (intel@c68dbd39).
+- Unregistered tool names (Brave, paper-search, parallel) left hook lists, matchers and seven skills; three hook scripts nothing wired were deleted.
+
+Instrument notes for the next pass. The transcript scan for hook attachments does not measure hook use: it showed 3 runs for the prompt clock that fires on every prompt, because dispatcher-run and silent hooks never appear under their own filename. `hook-triggers.jsonl` (2026-03-03 on) covers only hooks that log to it, 50 of 160 files, under labels that are not filenames. Recent blocks or rewrites mean the model still makes the mistake, so the hook stays whatever its age.
