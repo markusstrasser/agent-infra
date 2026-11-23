@@ -99,7 +99,6 @@
         "pretool-consensus-search.sh",
         "pretool-skill-log.sh",
         "pretool-source-remind.sh",
-        "pretool-read-discipline.sh",
         "pretool-dataset-probe-first.sh",
         "pretool-eval-preflight.sh",
         "pretool-modal-run-detach-nudge.sh"
