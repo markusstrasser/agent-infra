@@ -362,3 +362,7 @@ Probed in session 42b2ce11 on 2.1.330 with a sentinel path and a temporary dump 
 - `file(p).slice(1, 1)` is a Read with `offset: 1, limit: 1`.
 
 Consequence for our hooks: a read tracker cannot assume the content reached the model, since a script's read lands in a variable. The duplicate-read hooks now skip the existence probe and count only full reads since the file last changed (skills@fe31cf3, 14e25c9, e8812ea). Two sessions had drawn 115 and 99 duplicate-read warnings on one lane marker each from such wait loops.
+
+## Revisions
+
+- **2026-11-23 22:35 CST, addendum above: which fix stopped which warning.** The addendum read as if skills@fe31cf3 stopped the 115 and 99 warnings. Measured afterwards [DATA]: 397 of the 402 Read entries on `.done` markers in the two sessions (arena 819bc5a7, genomics dfaeff2a) are the `offset: 0, limit: 1` probe with a `repl_` id, so the cause is confirmed as `exists()` wait loops. All 453 `dup-read warn` rows on those markers carry the dispatcher's label and predate skills@14e25c9 (latest row 2026-11-23 12:22Z, commit 12:59Z); the tier that commit removed keyed on `path@offset` within 20 tool calls, which every 15-second poll satisfied. So 14e25c9 stopped those warnings. What fe31cf3 stops is the region hook counting the probe: four rows on one marker, two of them blocks at 6x and 7x. In the dispatcher the probe never counted toward the 3x warning or 4x block (its key carries the offset), so skipping it there only keeps the tracker file small. Commands: scratchpad `done_rows.py`, `done_shapes.py`, `git show 14e25c9`.
