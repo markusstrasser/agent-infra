@@ -29,6 +29,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from common.improvement_log import closed_headers
+
 import shell_env_loop_gate
 
 REPO = Path(__file__).resolve().parent.parent
@@ -204,8 +206,10 @@ def open_findings() -> list[dict]:
     if not IMPROVEMENT_LOG.exists():
         return []
     out, seen = [], set()
-    for line in IMPROVEMENT_LOG.read_text().splitlines():
-        if line.startswith("### ") and re.search(r"\[\s\]", line):
+    text = IMPROVEMENT_LOG.read_text()
+    closed = closed_headers(text)  # entries closed by an appended line (the log is append-only)
+    for line in text.splitlines():
+        if line.startswith("### ") and re.search(r"\[\s\]", line) and line.strip() not in closed:
             header = line[4:].strip()
             if header not in seen:
                 seen.add(header)

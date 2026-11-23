@@ -67,6 +67,11 @@ Append-only; mark state, never delete:
   2026-06-08). When a rule ships covering a class, bulk-mark its contributors `[>]` superseded-by.
 - **`[-]` rejected** — decided not to do (one-off, low-severity, or out of scope).
 
+**Flipping a glyph in a committed entry:** the commit-time guard refuses a rewritten line, so
+close the entry by appending `- **Closed YYYY-MM-DD:** [x] …` (or `[~]`, `[-]`, `[>]`) inside
+its block. `scripts/common/improvement_log.py` is the one definition of that; `propose-work`,
+`top_priorities` and `improvement_log_accretion` load it and stop counting the entry as open.
+
 **`[ ]` is reserved for genuinely-actionable, still-open infra/tooling/architecture work** —
 the only stream "drain the backlog" applies to, and the only one `gov-report`/`doctor` should
 count. Two streams, one file: the behavioral ledger (`[obs]`, mined for recurrence) and the

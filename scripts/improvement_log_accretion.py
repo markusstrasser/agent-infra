@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
+from common.improvement_log import closed_headers
+
 REPO = Path(__file__).resolve().parent.parent
 LOG = REPO / "improvement-log.md"
 
@@ -29,10 +31,14 @@ class OpenItem:
 
 def _parse_open_items(text: str) -> list[OpenItem]:
     lines = text.splitlines()
+    closed = closed_headers(text)  # entries closed by an appended line (the log is append-only)
     items: list[OpenItem] = []
     current: OpenItem | None = None
     for i, line in enumerate(lines, start=1):
         m = HDR.match(line)
+        if m and line.strip() in closed:
+            current = None
+            continue
         if m:
             current = OpenItem(
                 date=datetime.strptime(m.group(1), "%Y-%m-%d").date(),

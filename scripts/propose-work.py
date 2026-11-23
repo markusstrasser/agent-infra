@@ -24,6 +24,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
+from common.improvement_log import closed_headers
 from common.paths import (
     CLAUDE_DIR, RECEIPTS_PATH as RECEIPTS_FILE,
     TRIGGERS_FILE,
@@ -129,18 +130,22 @@ def unresolved_findings() -> list[dict]:
     current_date = None
     current_title = None
 
-    for line in IMPROVEMENT_LOG.read_text().splitlines():
+    text = IMPROVEMENT_LOG.read_text()
+    closed = closed_headers(text)  # entries closed by an appended line (the log is append-only)
+    current_header = ""
+    for line in text.splitlines():
         # Match date headers like ### [2026-03-04] ...
         date_match = re.match(r"^###\s+\[(\d{4}-\d{2}-\d{2})\]\s+(.*)", line)
         if date_match:
             current_date = date_match.group(1)
             current_title = date_match.group(2).strip()
+            current_header = line.strip()
             continue
 
         # Match status lines
         if line.strip().startswith("- **Status:**") and current_date and current_title:
             status_text = line.strip()
-            if "[ ]" in status_text and "no action" not in status_text.lower():
+            if "[ ]" in status_text and "no action" not in status_text.lower() and current_header not in closed:
                 age_days = (datetime.now() - datetime.strptime(current_date, "%Y-%m-%d")).days
                 findings.append({
                     "date": current_date,
