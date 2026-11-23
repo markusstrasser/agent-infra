@@ -321,3 +321,15 @@ The replays cover classic sessions almost entirely (8 transcripts carry Code Mod
 **Token cost of the positive control** (same prompt, haiku, low, n=1 each): classic 44,096 cache-write, 220,672 cache-read, 617 output, 5 turns, $0.0113; Code Mode 44,424 cache-write, 166,606 cache-read, 527 output, 4 turns, $0.0108. Thinking tokens are not broken out in `--output-format json`.
 
 **Not done.** perplexity, research and fmp tools are outside intel's backtest guard and its own block list (a contamination-policy call). The two justfile resume recipes inherit Code Mode from the caller. A hook that crashes or times out under Code Mode stays unprobed.
+
+### Addendum 18:25 CST: what a transcript inventory added
+
+The file scan above undercounted. Grouping 30 days of `hook_success` transcript records by command (stdout holding a top-level `additionalContext`, or stderr with no stdout) gave the lost output directly, free of test rows [DATA]. It found two more top-level emitters outside the lint's surface globs (`claim_bench/hooks/freshness_advisory.sh`, intel `tools/pipeline_status_banner.py`) and the hooks that block in one branch and warn on stderr in another, which the "not counted" caveat above referred to. Converted: the universal dispatcher's companion reminders (267 in 30 days; all its advisories now print as one object, skills@2031787), genomics' zsh-reserved-variable warning (414) and citation-cache advisory (27) (genomics@12e01c20b), agent-infra's background-job liveness note on Stop (87, 9d2f281b), dataset-probe-first and the governance-edit notice (skills@2248abb). The lint is clean over all 162 files wired in any settings.json.
+
+Readers of the old shape: genomics `scripts/drift_report.py` read the top-level key and printed "(no context)" after the conversion; fixed in genomics@12e01c20b. No other reader of another hook's output used the top-level key alone.
+
+Live controls in this Code Mode session: an Exa search created `/tmp/claude-search-burst-<pid>` (the running session picked up the new matcher), a Read cleared it, and the companion reminder and a duplicate-read note arrived as PreToolUse context.
+
+Left as they are: `stop-notify.sh` writes "/dev/tty: Device not configured" to stderr on most Stop events (about 5,800 in 30 days, noise and not an advisory); `stop-research-gate.sh` prints a non-blocking NOTE on stderr; the inline MEMORY.md length warning is SessionStart stderr, which goes to the user.
+
+**Intel backtests run before the guard worked.** The guard dates from 2026-02-26 and blocked nothing until today. In the surviving record no session created a forward-backtest scenario: 0 `backtest.py create` Bash calls in 210 intel transcripts (2026-05-25 to today, subagents included), no hit in the agentlogs index, and `datasets/backtests/` is empty. Transcripts from 2026-02-26 to 2026-05-24 are not on disk as files, so that window rests on the agentlogs search alone.
