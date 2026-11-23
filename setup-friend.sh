@@ -368,9 +368,6 @@ store_key "EXA_API_KEY" "Exa (neural web search)" \
 store_key "BRAVE_API_KEY" "Brave Search API" \
     "https://brave.com/search/api/" "optional"
 
-store_key "PERPLEXITY_API_KEY" "Perplexity (grounded search)" \
-    "https://www.perplexity.ai/settings/api" "optional"
-
 store_key "S2_API_KEY" "Semantic Scholar (paper search)" \
     "https://www.semanticscholar.org/product/api#api-key-form" "optional"
 
@@ -682,7 +679,7 @@ _load_keychain_key() {
         val=$(security find-generic-password -a "llmx" -s "$key" -w 2>/dev/null) && export "$key=$val"
     fi
 }
-for _k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY EXA_API_KEY BRAVE_API_KEY PERPLEXITY_API_KEY S2_API_KEY XAI_API_KEY MOONSHOT_API_KEY; do
+for _k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY EXA_API_KEY BRAVE_API_KEY S2_API_KEY XAI_API_KEY MOONSHOT_API_KEY; do
     _load_keychain_key "$_k"
 done
 unset _k

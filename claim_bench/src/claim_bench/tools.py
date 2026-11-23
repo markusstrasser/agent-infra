@@ -1,7 +1,7 @@
 """Retrieval @tool wrappers for claim-verification benchmark.
 
 Phase 1 ships one tool only: `exa_search()`. Phase 2+ may add scite,
-Semantic Scholar, Perplexity, Brave. Keeping this module narrow on
+Semantic Scholar, Brave. Keeping this module narrow on
 purpose — the point of Phase 1 is to validate the adapter pattern works
 end-to-end, not to expose every possible search engine.
 
