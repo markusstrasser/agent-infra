@@ -9,6 +9,9 @@ A launch is a `["claude", "-p", ...]` / `["codex", "exec", ...]` argv list, or t
 file. Its flags are looked for in the enclosing Python function, or, in a shell file, on the launch's own lines and in
 the arrays it expands. A `claude -p --resume/--continue` keeps its session's model, so only its effort must be named:
 a bare resume takes the saved default (measured 2026-11-11: a session run at low resumed at xhigh).
+A fresh `claude -p` must also settle Code Mode: CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 in the caller's shell swaps the
+tool set for a REPL, so the launch strips or sets the variable (its name must appear with the launch). A resume keeps
+whatever its caller has: the session it continues was started under one tool set, and the recipe cannot know which.
 A line carrying `headless-pin: ok` (say why) is skipped. With no PATH, the harness roots are scanned, and with them
 the agent definitions in AGENT_DIRS: one without `model:` and `effort:` runs at its parent session's.
 """
@@ -47,6 +50,7 @@ FLAGS = {
     "claude": {
         "model": re.compile(r"--model\b"),
         "effort": re.compile(r"--effort\b"),
+        "code mode": re.compile(r"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"),
     },
     "codex": {
         "model": re.compile(r"""(?:["'\s(]-m["'\s]|--model\b)"""),
@@ -157,8 +161,8 @@ def audit_file(path: Path) -> list[str]:
         if WAIVER in scope:
             continue
         missing = [name for name, pattern in FLAGS[kind].items() if not pattern.search(scope)]
-        if kind == "claude" and RESUMES.search(scope) and "model" in missing:
-            missing.remove("model")
+        if kind == "claude" and RESUMES.search(scope):
+            missing = [name for name in missing if name == "effort"]
         if missing:
             problems.append(f"{path}:{line_no}  {kind} launch names no {' or '.join(missing)}")
     return problems

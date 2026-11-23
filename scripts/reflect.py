@@ -216,6 +216,7 @@ def llm_enrich(proposal: dict) -> dict:
     env = dict(os.environ)
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("CLAUDE_API_KEY", None)
+    env.pop("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", None)  # same tool set whatever the caller's shell exports
     try:
         r = subprocess.run(
             ["claude", "-p", "--model", ENRICH_MODEL, "--effort", ENRICH_EFFORT, "--permission-mode", "dontAsk", "--tools", "",

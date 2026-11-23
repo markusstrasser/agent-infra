@@ -66,6 +66,17 @@ def test_resume_needs_effort_but_not_model(tmp_path: Path) -> None:
     assert problems(tmp_path, "r2.sh", 'claude -p -r "$ID" --effort "$EFFORT" "/compact"\n') == []
 
 
+def test_fresh_launch_must_settle_code_mode(tmp_path: Path) -> None:
+    pinned = 'def run(p, env):\n    env.pop("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", None)\n'
+    launch = '    return ["claude", "-p", "--model", "opus", "--effort", "low", p]\n'
+    (found,) = problems(tmp_path, "c.py", "def run(p, env):\n" + launch)
+    assert "code mode" in found and "model" not in found
+    assert problems(tmp_path, "c2.py", pinned + launch) == []
+    shell = 'claude -p --model opus --effort low "$p"\n'
+    assert len(problems(tmp_path, "c.sh", shell)) == 1
+    assert problems(tmp_path, "c2.sh", "env -u CLAUDE_CODE_EXPERIMENTAL_CODE_MODE " + shell) == []
+
+
 def test_python_in_a_shell_heredoc_is_checked(tmp_path: Path) -> None:
     text = "python3 - <<'PY'\nr = subprocess.run(\n    [\"claude\", \"-p\", \"--model\", MODEL],\n    input=p)\nPY\n"
     found = problems(tmp_path, "hook.sh", text)

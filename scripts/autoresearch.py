@@ -606,7 +606,9 @@ def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str,
     # Keys stay in the parent env for llmx API paths that explicitly need them.
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDECODE", "CLAUDE_SESSION_ID",
-                        "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")}
+                        "ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
+                        # same tool set whatever the caller's shell exports
+                        "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE")}
 
     try:
         result = subprocess.run(

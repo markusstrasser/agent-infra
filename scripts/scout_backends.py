@@ -179,11 +179,14 @@ def _claude_ask(repo: Path, prompt: str, timeout: int, model: str, effort: str) 
         "--strict-mcp-config",  # drop project MCPs — scouts probe the repo, not tools
         "--allowedTools", *CLAUDE_READONLY_BASH,
     ]  # fmt: skip
+    env = _sub_env()
+    # The allowlist above names classic tools; Code Mode would swap them for a REPL.
+    env.pop("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", None)
     try:
         # prompt via stdin: --allowedTools is variadic and would swallow a trailing arg
         r = subprocess.run(
             cmd, input=prompt, capture_output=True, text=True,
-            timeout=timeout, cwd=repo, env=_sub_env(),
+            timeout=timeout, cwd=repo, env=env,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         return ScoutReply(False, "(timeout)")
