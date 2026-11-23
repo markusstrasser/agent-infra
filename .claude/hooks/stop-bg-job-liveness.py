@@ -32,7 +32,10 @@ So we need no PID ledger and no substring pgrep (banned: `*forkDC*` once matched
 
 Contract (Claude Code 2.1.x):
   - Stop envelope on stdin: `.session_id`, `.transcript_path`, `.stop_hook_active`.
-  - Advisory ONLY — emits reason text, never `{"decision":"block"}`.
+  - Advisory ONLY — prints `hookSpecificOutput.additionalContext` (event Stop), never
+    `{"decision":"block"}`. Stop context continues the turn once so the agent can read the
+    dead job's output; it then ends, because the next Stop carries `stop_hook_active`.
+    Until 2026-11-23 the text went to stderr with exit 0, which Claude never sees.
   - Fails OPEN: any error -> exit 0, silent.
   - Honors `stop_hook_active` (infinite-loop guard, per the hook design principles).
 
