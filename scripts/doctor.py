@@ -324,6 +324,42 @@ def check_headless_pins() -> list[Check]:
     return [c.ok(f"{files} files, every headless launch and agent definition names its model and effort")]
 
 
+def dead_mcp_matcher_entries(matcher: str) -> list[str]:
+    """Entries of a hook matcher that name an MCP server with no tool, in a matcher Claude Code reads as exact names.
+
+    A matcher made only of letters, digits, `_`, `-`, spaces, `,` and `|` is a list of exact tool names, so
+    `mcp__exa` matches no tool. `mcp__exa__.*` makes the matcher a regex and matches the server's tools."""
+    if not matcher or not re.fullmatch(r"[A-Za-z0-9_\-, |]*", matcher):
+        return []
+    entries = [entry.strip() for entry in re.split(r"[|,]", matcher)]
+    return [entry for entry in entries if entry.startswith("mcp__") and "__" not in entry[len("mcp__"):]]
+
+
+def check_hook_matchers(settings_paths: list[Path] | None = None) -> list[Check]:
+    """No hook matcher names a bare MCP server prefix.
+
+    Until 2026-11-23 the global search-hook group (research-skill gate, search-burst, consensus-search), intel's
+    backtest guard and personal's epistemics reminder were wired this way and ran on WebSearch/WebFetch only."""
+    c = Check("hook-matchers", "global")
+    if settings_paths is None:
+        settings_paths = [GLOBAL_SETTINGS, *sorted(PROJECTS_DIR.glob("*/.claude/settings.json"))]
+    dead: list[str] = []
+    seen = 0
+    for path in settings_paths:
+        try:
+            hooks = json.loads(path.read_text()).get("hooks") or {}
+        except (OSError, json.JSONDecodeError):
+            continue
+        for event, groups in hooks.items():
+            for group in groups if isinstance(groups, list) else []:
+                seen += 1
+                for entry in dead_mcp_matcher_entries(str(group.get("matcher") or "")):
+                    dead.append(f"{str(path).replace(str(Path.home()), '~')} {event}: {entry}")
+    if dead:
+        return [c.fail(f"{len(dead)} matcher entr(ies) match no tool (write mcp__<server>__.*): " + "; ".join(dead[:8]))]
+    return [c.ok(f"{seen} hook groups, no bare MCP server prefix in an exact-name matcher")]
+
+
 def check_memory_health() -> list[Check]:
     """Check MEMORY.md sizes across projects."""
     checks = []
@@ -1455,6 +1491,7 @@ def run_all_checks(project_filter: str | None = None) -> list[Check]:
         all_checks.extend(check_memory_health())
         all_checks.extend(check_codex_tier())
         all_checks.extend(check_headless_pins())
+        all_checks.extend(check_hook_matchers())
         all_checks.extend(check_stale_agents())
         all_checks.extend(check_telemetry_freshness())
         all_checks.extend(check_agentlogs_ingest_lag())
