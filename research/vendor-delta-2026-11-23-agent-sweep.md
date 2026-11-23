@@ -231,3 +231,37 @@ What native `/goal` does not give, and the removed hooks did: a stop condition c
 Kept, against the earlier proposal: `mods/tick`. Its only stated reason is the "~15 routines / 24h / account" quota in `wakeup-cadence.md`. The docs don't mention such a quota, but I did not trace where the number came from, and one call in 45 days is not evidence the limit is unreal. The stale `genomics/.claude/goal-run` marker (Jul 27) is now inert and was left in place.
 
 Unrelated failures seen in `just smoke`, not caused by this change: genomics retired `session-start-test-suite.sh` on 2026-11-18 and its `.codex/hooks.json` mirror still calls it (`codex hook compat` fail=1, `codex parity` 1 file out of sync). `codex_parity_sync.py` run for genomics would regenerate it.
+
+## Correction 2026-11-23 16:30 CST: Code Mode is in use
+
+The "Other changes" line above says Code Mode is "Not enabled here". That was stale when written. The operator has launched sessions with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude …` by hand since 2026-11-22 23:51 (atuin, 6 launches). 7 of the 23 main-session transcripts touched on 11-23 carry `REPL` tool_use records (arena 2, genomics, personal, spaced, tomas-site, agent-infra); none of the 1,668 transcripts from 11-04 to 11-22 do [DATA]. The variable is set per launch, in no settings file, dotfile or launcher.
+
+Trigger: an X thread recycling Anthropic's "Code execution with MCP" and "Advanced tool use" engineering posts (both late 2025, not re-fetched [UNVERIFIED]) as new.
+
+**Hooks inside scripts, probed in session 42b2ce11 (2.1.330) [DATA]:**
+
+| Path | Probe | Result |
+|---|---|---|
+| Bash deny (`pretool-bash-dispatch.py`, exit 2) | `pgrep -fl` on a pattern that matches nothing; `test -e` under `~/.config/secrets` | Refused both times; `hook-triggers.jsonl` logged the blocks |
+| Bash rewrite (`uv-python-guard`) | `python3 -c 'print(sys.executable)'` | Printed the repo `.venv` interpreter, so the rewrite is applied |
+| Read deny (`pretool-secret-path-read-guard.py`) | `file(p).text()`, `file(p).exists()` and `tools.Read` on a nonexistent path under `~/.config/secrets` | All three refused |
+| Write/Edit hooks via `write()`/`edit()` | not probed | unknown |
+| MCP-matcher hooks (research gate, search burst) via `tools.mcp__…` | not probed | unknown |
+| Advisory hook text (exit 0 with stderr or additionalContext) | `dup-read` logged a warn; no text reached the model | Looks lost inside scripts; one observation |
+| A hook that crashes or times out | not probed | Fails open per CL:255 unless `onFailure: "block"` |
+
+`onFailure: "block"` is on one hook only: the append-only Write|Edit guard in agent-infra's project settings. No global PreToolUse hook carries it, so "the protected-data guards already carry" above overstated the coverage. Trigger rows from scripts log `"tool": ""`.
+
+**Tool-definition cost.** First-turn context (input + cache write + cache read of the first main-chain assistant record), sessions on 2.1.32x since 11-13 [DATA]:
+
+| Project | Classic median (n) | Code Mode median (n) |
+|---|---|---|
+| agent-infra | 60,245 (1) | 58,338 (1) |
+| arena | 59,663 (17) | 54,105 (2) |
+| genomics | 75,044 (4) | 66,363 (1) |
+| personal | 64,473 (8) | 58,199 (1) |
+| spaced | 58,024 (1) | 42,057 (1) |
+
+Code Mode starts 2k to 16k tokens lower. The posts' 150k → 2k case does not exist here: MCP tool search has deferred schemas since 2.1.7 and we run three MCP servers. Samples are small and SessionStart hook text varies by session. Reasoning and output tokens per task are not measured: no matched task pair exists, so whether fewer model round-trips lowers total cost is open.
+
+**Inheritance.** `lane` strips session variables with `env -u` but not this one, so a `claude` worker started from a Code Mode session runs in Code Mode unpinned; `bgrun` uses `env -i` and does not. Not fixed here.
