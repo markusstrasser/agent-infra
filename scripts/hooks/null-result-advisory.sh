@@ -54,7 +54,7 @@ done
 if [ "$HAS_OQ" = "false" ]; then
     MSG="Research file with claims table but no open_questions.md found. Null results and refutations are first-class knowledge. Consider: schemas/open_questions.md template for tracking question resolutions. Advisory only — not blocking. See Phase 2.1 in epistemic v2 plan."
     SAFE_MSG=$(printf '%s' "$MSG" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null)
-    [ -n "$SAFE_MSG" ] && echo "{\"additionalContext\": ${SAFE_MSG}}"
+    [ -n "$SAFE_MSG" ] && echo "{\"hookSpecificOutput\": {\"hookEventName\": \"PostToolUse\", \"additionalContext\": ${SAFE_MSG}}}"
 
     # Log to epistemic-metrics.jsonl for shadow mode tracking
     python3 -c "

@@ -115,7 +115,7 @@ def main() -> int:
     except Exception:
         pass
 
-    out = {"additionalContext": f"{MARKER} {msg}"}
+    out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": f"{MARKER} {msg}"}}
     print(json.dumps(out))
     return 0
 

@@ -320,11 +320,11 @@ def main():
         ).strip()
 
     if _body(new_text) != _body(text):
-        print(json.dumps({"additionalContext": (
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": (
             f"knowledge-index hook ABORTED on {file_path}: regeneration would alter "
             f"the document body (data-loss guard tripped). File left unchanged; "
             f"the index block was NOT updated. Inspect the generator."
-        )}))
+        )}}))
         sys.exit(0)
 
     # Atomic write — write to a temp sibling then rename, so an interrupted write
@@ -361,7 +361,7 @@ def main():
     # Warnings ("no frontmatter") are actionable — agent can fix.
     # Correction advisory is actionable — agent can run propagation check.
     if fm_warning:
-        output = {"additionalContext": fm_warning}
+        output = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": fm_warning}}
         print(json.dumps(output))
     elif corrections:
         # Check if corrections are new (not in prior index block)
@@ -372,12 +372,13 @@ def main():
                     prior_corrections.append(line.strip())
         new_corrections = [f"@correction | {c}" for c in corrections]
         if set(new_corrections) != set(prior_corrections):
-            output = {
+            output = {"hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
                 "additionalContext": (
                     f"CORRECTION detected in {file_path}. "
                     f"Run: uv run python3 /Users/alien/Projects/agent-infra/scripts/propagate-correction.py --from {file_path}"
                 )
-            }
+            }}
             print(json.dumps(output))
 
 

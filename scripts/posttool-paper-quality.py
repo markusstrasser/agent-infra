@@ -115,7 +115,7 @@ def main() -> int:
     if not context:
         return 0
 
-    print(json.dumps({"additionalContext": context}))
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}))
     return 0
 
 
