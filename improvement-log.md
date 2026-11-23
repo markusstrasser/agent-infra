@@ -19,19 +19,33 @@ Source: `/session-analyst` skill analyzing transcripts from `~/.claude/projects/
 > Session-analyst / `/observe` retro write behavioral findings as `[obs]`, never `[ ]`.
 > Backfill of the pre-2026-06-08 log: `scripts/reclassify_improvement_log.py`.
 
+### [2026-11-23] [x] CLOSED: the two 2026-11-23 hook defects below (server-prefix matchers, top-level additionalContext)
+- **What:** both are implemented; each entry carries a Resolution line with the commits. Their headers still read `[ ]`: `pre-commit-protected-paths` blocks rewriting an existing line, the same clash between gov-id's state flips and the append-only guard logged earlier.
+- **Status:** [x] implemented
+
+### [2026-11-23] [x] A warning made audible shows its false-positive rate at once — check the rate before delivering
+- **What:** two advisories that had never reached a model fired wrongly the moment they could. The regression/DAG reminder matched `ols` inside `tools` (3,285 of 3,382 fires in 30 days; whole-word now, skills@fc5d579). The edit-error recovery hook fired on a successful edit of a file quoting the error text and cannot fire on a real failed Edit, which Claude Code rejects before hooks run; retired (85a3685e).
+- **Evidence:** `~/.claude/hook-telemetry/regression-dag-gate.jsonl`; a failing Edit left the recovery hook's trigger count at 9. The suite also wrote fixtures into the live trigger log, so its per-hook volumes were inflated (redirected, skills@6b72fc2).
+- **How to apply:** before converting a mute advisory, read its fire log for what matched. Mixed hooks (block in one branch, stderr warn on exit 0 in another) were not swept.
+- **Status:** [x] implemented for the two cases; the mixed-hook sweep is not done
+
 ### [2026-11-23] [ ] Server-prefix hook matchers match no tool — three research gates dormant on MCP searches
 - **What:** a matcher of exact-match characters only is a list of exact tool names, so `mcp__exa`, `mcp__research`, `mcp__brave-search`, `mcp__perplexity`, `mcp__firecrawl`, `mcp__scite`, `mcp__parallel` (global PreToolUse group), `mcp__exa|mcp__duckdb` (intel `backtest_guard.sh`) and `mcp__exa|mcp__brave-search|mcp__perplexity` (personal `epistemics-remind.sh`) never match. `pretool-research-skill-gate.py`, `pretool-search-burst.sh` and `pretool-consensus-search.sh` fire on WebSearch and WebFetch only.
 - **Evidence:** hooks docs ("a matcher like `mcp__memory` … matches no tool"); two headless runs each made one Exa call and neither created `/tmp/claude-search-burst-<pid>`. Details and probes: `research/vendor-delta-2026-11-23-agent-sweep.md`, follow-up of 2026-11-23.
 - **Proposed fix:** write each prefix as `mcp__<server>__.*`; add a doctor check that flags an exact-name matcher alternative of the form `mcp__<server>`. Before enabling, give `search-burst` a reset that an agent reading results inline can reach: its reset arms are tools this matcher group never sees (Read, Grep), so the 30-search block would not clear.
 - **Why not fixed now:** it switches blocking gates on in every project at once (hard limit 4); operator call.
+- **Resolution 2026-11-23:** operator "ok fix it all". Matchers: ~/.claude 7007a5e, intel 269b2589, personal f00cad1d; doctor `hook-matchers` check: af3d8220. Made safe first: search-burst (skills@0a1e354, replay 78 → 1 refusals / 30 d), research-skill gate (skills@bca780e, replay 0 would-block in 1,689 sessions), intel backtest guard read `$1` and never blocked (intel@269b2589). Positive control: a headless Exa call creates the burst counter in classic and Code Mode.
 - **Status:** [ ] open
+- **Closed 2026-11-23:** [x] implemented, see the Resolution line. The header keeps `[ ]` because the append-only guard refuses an in-place flip.
 
 ### [2026-11-23] [ ] About 25 shared hooks print top-level additionalContext, which Claude Code does not deliver
 - **What:** `additionalContext` is read only inside `hookSpecificOutput`. Hooks that print `{"additionalContext": …}` exit 0 and their text lands in the transcript as `hook_success` stdout, never in the model's context. Examples: `pretool-modal-run-detach-nudge.sh`, `posttool-dup-read.sh`, the warn path of `pretool-universal-dispatch.py`.
 - **Evidence:** in session 42b2ce11 the Exa guard (`hookSpecificOutput` form) was delivered and the modal nudge and the 4x dup-read warning were not, though both logged triggers; across all transcripts the dup-read text appears 0 times as `hook_additional_context`. Sweep: files under `skills/hooks` where the count of `additionalContext` exceeds the count of `hookSpecificOutput`.
 - **Proposed fix:** one emit helper per language that prints the `hookSpecificOutput` form with the event name; migrate every emitter; extend `lint_hook_input_contract.py` to reject the top-level form.
 - **Why not fixed now:** about 25 advisories would start reaching models in every project with no measured rate; operator call on doing it in one step or by batch.
+- **Resolution 2026-11-23:** operator "ok fix it all". skills@8b4911f, 15ea606; lint rule skills@6edd9b5 (clean on all surfaces); genomics@4c8433b51; intel@5a94a5e1; agent-infra c1c5a3a1; ~/.claude 331e3bb plus the untracked session-init.sh. Literal event names per emitter instead of a shared helper; the lint enforces the shape. Same class in another form, stderr on exit 0, fixed for six stderr-only hooks (skills@e5d3c66, fc5d579; genomics@8bb228605).
 - **Status:** [ ] open
+- **Closed 2026-11-23:** [x] implemented, see the Resolution line. The header keeps `[ ]` because the append-only guard refuses an in-place flip.
 
 ### [2026-07-21] [x] SHIP: sessionstart-recent-deliverables SHADOW scaffold (advisory held)
 - **What:** `skills/hooks/sessionstart-recent-deliverables.py` — git-log path filter + audit/debug fallback; `RECENT_DELIVERABLES_MODE=shadow` logs to `~/.claude/sessionstart-recent-deliverables-shadow.jsonl`; advisory inject held until ≥2026-07-24 ablation close. **Not wired** into global settings (propose when graduating).

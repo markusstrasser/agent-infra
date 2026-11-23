@@ -290,3 +290,34 @@ Reading: every blocking guard tested holds inside a script. A warning reaches th
 **Token cost of the two headless runs** (same prompt, 3 turns, n=1 each): classic 54,531 cache-write, 106,496 cache-read, 251 output, $0.0121; Code Mode 44,820 cache-write, 116,118 cache-read, 272 output, $0.0103. Thinking tokens are not broken out in `--output-format json` usage.
 
 Source check: Exa returns `anthropic.com/research/code-execution-with-mcp` dated 2025-11-04. The "Advanced tool use" post's date stays unverified.
+
+## Closing 2026-11-23 17:25 CST: both defects fixed, plus what the fix turned up
+
+Operator: "ok fix it all". The "not fixed" statements in the follow-up above are superseded by this section. Everything here was run in session 42b2ce11 on 2.1.330 [DATA] unless a commit is cited.
+
+**Top-level `additionalContext`.** Every emitter now prints `{"hookSpecificOutput": {"hookEventName": …, "additionalContext": …}}`: the shared hooks (skills@8b4911f, 15ea606), 14 genomics hooks (genomics@4c8433b51), intel's `hook_runtime` library, its Write/Edit dispatcher, six session-start notes and three inline settings hooks (intel@5a94a5e1), agent-infra's local hooks (c1c5a3a1) and `~/.claude/hooks/session-init.sh`. `lint_hook_input_contract.py` rejects the top-level form (skills@6edd9b5) and is clean across all surfaces. Live evidence: this session's post-compaction context carried session-init's RECENT COMMITS block, which earlier sessions stored as `hook_success` stdout with empty content.
+
+**Stderr on exit 0 is the same defect in another form.** The hooks reference says "Claude never sees stderr from a hook that exits 0". Six hooks spoke only that way and are converted: citation-remind, corpus-remind (244 fires in 30 days), writing-style-lint, reception-payload-llm (a paid Haiku review, discarded), the regression/DAG reminder (skills@e5d3c66, fc5d579) and genomics' prebuild-research check (genomics@8bb228605). The scan that found them counts only hooks with no blocking path and no context channel; a hook that blocks in one branch and warns on stderr in another is not counted and was fixed only where met (search-burst, the research gate's advisory mode).
+
+**Making a warning audible exposes its false-positive rate.** Two cases, both caught the moment they first arrived:
+
+- The regression/DAG reminder matched `ols` inside `tools` and `logit` inside `logits`: 3,285 of 3,382 fires in 30 days. Whole-word matching now (skills@fc5d579).
+- agent-infra's edit-error recovery hook fired on a successful edit of a file that quotes the error string. It could never fire on a real failed Edit: Claude Code returns "String to replace not found" as a validation rejection before hooks run (docs, and a probe that left its trigger count unchanged). Retired (85a3685e).
+
+**Server-prefix matchers.** Fixed in `~/.claude/settings.json` (7007a5e), intel (269b2589) and personal (f00cad1d); `doctor` fails on the pattern (af3d8220). Positive control: one Exa call from a headless haiku session now creates the search-burst counter, in classic and in Code Mode (cost below). Three things were fixed first, each of which would have misfired once MCP searches became visible:
+
+| Hook | What a matcher-only fix would have done | Evidence | Fix |
+|---|---|---|---|
+| search-burst | refused every search after 30 until a WebFetch: Read and Grep, its other reset tools, are outside the matcher group | replay of 30 days of transcripts: 78 refusals across 6 agents | one advisory at 10, one refusal at 30, then the count restarts; the universal dispatcher clears it on local reads; replay: 1 refusal, 24 advisories (skills@0a1e354) |
+| research-skill gate | blocked a search that follows `tools.Skill` in the same REPL script, and any researcher subagent (no Skill tool) | an in-script tool call's transcript record appears only after the script ends (probed with a Read) | REPL code calling Skill research counts; subagent calls pass (skills@bca780e). Replay: 0 would-block calls in 1,689 sessions |
+| intel backtest guard | nothing: it read the tool name from `$1`, which hooks never get | read of the script | reads stdin; blocks exa and duckdb queries under a lock file in a scratch project dir (intel@269b2589) |
+
+The replays cover classic sessions almost entirely (8 transcripts carry Code Mode records), so the Code Mode behaviour of search-burst rests on the design (a single refusal, no wall) and not on measured rates.
+
+**Code Mode inheritance.** Fresh `claude -p` launches in scout, reflect, autoresearch (dc9795f1), the reception hook and claude-code-verify (skills@32fe907) strip the variable; `headless_pin_audit` now requires it for fresh launches and is clean over 554 files. Resumes keep the caller's value: the session they continue was started under one tool set.
+
+**Telemetry.** The hook test suite wrote its fixtures to the live trigger log; every research-skill-gate "block" row before today was a test snippet. `skills/hooks/conftest.py` redirects both logs (skills@6b72fc2). Per-hook volumes quoted earlier in this memo predate that and may include test rows.
+
+**Token cost of the positive control** (same prompt, haiku, low, n=1 each): classic 44,096 cache-write, 220,672 cache-read, 617 output, 5 turns, $0.0113; Code Mode 44,424 cache-write, 166,606 cache-read, 527 output, 4 turns, $0.0108. Thinking tokens are not broken out in `--output-format json`.
+
+**Not done.** perplexity, research and fmp tools are outside intel's backtest guard and its own block list (a contamination-policy call). The two justfile resume recipes inherit Code Mode from the caller. A hook that crashes or times out under Code Mode stays unprobed.
