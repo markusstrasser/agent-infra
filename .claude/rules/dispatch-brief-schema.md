@@ -49,6 +49,6 @@ engine's argparse — `just` itself does not parse them.
 
 ## Status
 
-Phase 1 of `.claude/plans/2026-06-16-just-cli-dispatch-unification.md`.
+Phase 1 of the 2026-06-16 just-cli dispatch unification plan (plan file expired; the recipes are the record).
 `gather`/`critique` implement this; `code-review`/`rsi` adopt it when they
 graduate from skill to recipe (Phase 3, gated on Phase-2 measurement).

@@ -33,3 +33,15 @@ CLAUDE.md (human-owned constitution) + project rules, not the global layer.):
 Measure: sum `wc -c` over CLAUDE.md + rules without `paths:` frontmatter + MEMORY.md.
 Every subagent spawn pays this too — budget new always-loaded content against it.
 Historical (2026-04-05): Agent-Infra 18.7K / Selve 21K / Genomics 32.9K tokens always-loaded.
+
+## 2026-11-23: wider trim, first tranche (`scripts/context-budget.py`, tokens)
+
+| Project | Always loaded before | After | Max loaded after |
+|---|---|---|---|
+| agent-infra | 18,646 | 18,156 | 28,968 |
+| genomics | 25,283 | 24,794 | 49,038 |
+| intel | 29,555 | 29,046 | 109,494 |
+
+The whole change is global rules (always, 8 files): 4,643 → 4,153. Dates, prices and measurements moved from `llmx-routing.md` and `wakeup-cadence.md` to `~/.claude/references/*-evidence.md`. Dead tool names and one expired plan pointer were fixed in intel, genomics and agent-infra at no measurable size.
+
+What remains is mostly judgment content, which this tranche did not touch: intel's path-scoped rules are 78K tokens across 40 files, and its always-loaded set carries a 6.3K CLAUDE.md, 4.8K of overviews and 2.8K of `stance-stability.md`; genomics always loads a 4.5K veto index and a 4.5K MEMORY.md.
