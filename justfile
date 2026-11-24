@@ -77,7 +77,7 @@ harness-cost-meter *args:
 skills-budget *args:
     uv run python3 scripts/skills_budget.py {{args}}
 
-# Sync ~/.claude/skills → ~/.agents/skills + ~/.codex/skills
+# Sync ~/.claude/skills → ~/.agents/skills (Codex) + ~/.gemini/skills (Antigravity CLI)
 [group('health')]
 sync-agent-skills *args:
     uv run python3 scripts/sync_agent_skills.py {{args}}

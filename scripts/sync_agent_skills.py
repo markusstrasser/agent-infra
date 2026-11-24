@@ -3,6 +3,8 @@
 
 Mirrors Claude global skill symlinks into Codex discovery:
   ~/.agents/skills  (open agent skills standard)
+and into the Antigravity CLI's shared skill folder:
+  ~/.gemini/skills
 
 Do not mirror into ~/.codex/skills — that path is Codex's bundled/.system store
 only; managed skills live under ~/.agents/skills (+ per-repo .agents/skills).
@@ -40,6 +42,8 @@ def main() -> int:
     off = claude_disabled_skills(home / ".claude" / "settings.json")
     targets = [
         ("codex_agents", home / ".agents" / "skills"),
+        # Antigravity CLI (agy) reads ~/.gemini/skills ("Shared"); the App does not.
+        ("antigravity_cli", home / ".gemini" / "skills"),
     ]
 
     con.header("Agent skills sync" + (" (check)" if args.check else ""))
