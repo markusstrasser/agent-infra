@@ -762,8 +762,15 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
     # its transaction's journal would not fit beside the DB, and a refused run is
     # not stamped, so each mount would redo the 8 GiB snapshot first
     # (2026-11-24: prune + VACUUM took 15 GiB free to 0.5, ENOSPC, rerun on mount).
-    uv run agentlogs prune --keep-days "{{keep_days}}" --check-room --no-lock \
-        || { echo "FAIL: no room beside $DB for prune (disk preflight)" >&2; exit 1; }
+    # A short disk first gets the step that frees it, the raw-file archive
+    # (4.2 GB that night; it needs neither the snapshot nor the prune), and is
+    # then asked again, so a full disk cannot keep the job from emptying it.
+    if ! uv run agentlogs prune --keep-days "{{keep_days}}" --check-room --no-lock; then
+        echo "[$(date +%H:%M:%S)] no room for prune: raw-file archive (>14d) first..."
+        uv run python3 scripts/archive_raw_logs.py --apply
+        uv run agentlogs prune --keep-days "{{keep_days}}" --check-room --no-lock \
+            || { echo "FAIL: no room beside $DB for prune after the raw-file archive (disk preflight)" >&2; exit 1; }
+    fi
     out="{{dest}}/agentlogs-$(date +%Y-%m-%d).db"
     echo "[$(date +%H:%M:%S)] snapshot: .backup -> $out"
     sqlite3 "$DB" ".backup '$out'"
