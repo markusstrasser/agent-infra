@@ -36,6 +36,8 @@ Hard-won shape (every one of these was a real failure on 2026-06-10):
 
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -121,6 +123,7 @@ class PrunePlan:
     record_refs: int
     size_before_mb: float
     size_after_mb: float | None = None
+    vacuum_skipped: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -189,6 +192,129 @@ def truncate_wal(db: sqlite3.Connection) -> None:
         _log("wal truncated")
 
 
+# Free-space gate before every VACUUM. VACUUM copies the database "into a
+# temporary database file and then overwriting the original with the contents
+# of the temporary file", through "a rollback journal or write-ahead log WAL
+# file ... just as it would be for any other database transaction", so it
+# needs "as much as twice the size of the original database file" free
+# (https://www.sqlite.org/lang_vacuum.html §3). The temp file is "no larger
+# than the original database" and goes to the first writable directory of
+# temp_store_directory, SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp, /tmp, "."
+# (https://www.sqlite.org/tempfiles.html §2.9, §5); on this Mac all of those
+# share the internal disk with the database. 2026-11-24: an ungated VACUUM of
+# the 8 GiB store took the disk from 15.2 to 0.5 GiB free, failed "database or
+# disk is full" and broke another project's build; the archive job's stamp was
+# not renewed, so every volume mount reran it. The reserve keeps room for the
+# rest of the machine while VACUUM runs.
+_VACUUM_FREE_RESERVE_BYTES = 4 << 30
+
+
+def _free_bytes(path: str) -> int:
+    return shutil.disk_usage(path).free
+
+
+def _device(path: str) -> int:
+    return os.stat(path).st_dev
+
+
+def _sqlite_temp_dir(db: sqlite3.Connection) -> str:
+    """The directory SQLite's unix VFS picks for VACUUM's temp database
+    (tempfiles.html §5 order)."""
+    row = db.execute("PRAGMA temp_store_directory").fetchone()
+    for d in (
+        row[0] if row else None,
+        os.environ.get("SQLITE_TMPDIR"),
+        os.environ.get("TMPDIR"),
+        "/var/tmp",
+        "/usr/tmp",
+        "/tmp",
+    ):
+        if d and os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+            return d
+    return "."
+
+
+def vacuum_room(db: sqlite3.Connection) -> list[tuple[str, int, int]]:
+    """(directory, need, free) per volume VACUUM writes to: the live pages for
+    the temp copy, the copy-back (the live pages through the WAL; the whole old
+    file through a rollback journal), and the reserve on each volume. An
+    in-memory database needs nothing."""
+    db_file = db.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
+    if not db_file:
+        return []
+    pages, freelist, page_size = db.execute(
+        "SELECT page_count, freelist_count, page_size "
+        "FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()"
+    ).fetchone()
+    live = (pages - freelist) * page_size
+    wal = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    need: dict[int, list] = {}
+    for d, size in (
+        (os.path.dirname(db_file), live if wal else pages * page_size),
+        (_sqlite_temp_dir(db), live),
+    ):
+        entry = need.setdefault(_device(d), [d, _VACUUM_FREE_RESERVE_BYTES])
+        entry[1] += size
+    return [(d, n, _free_bytes(d)) for d, n in need.values()]
+
+
+def vacuum_if_room(db: sqlite3.Connection, log=_log) -> str | None:
+    """VACUUM when the disk can take it. Otherwise skip it with one loud line
+    and return that line: the database stays as committed, valid but not
+    shrunk, and later inserts reuse its free pages. Callers exit 0 on a skip:
+    the work they verify (rows deleted, trimmed) is done, and a nonzero exit
+    would rerun the whole job on the next trigger into the same full disk."""
+    truncate_wal(db)  # a previous transaction's -wal would skew the reading
+    for d, need, free in vacuum_room(db):
+        if free < need:
+            line = (
+                f"[DEGRADED] VACUUM SKIPPED: needs {need / 2**30:.1f} GiB free on {d} "
+                f"(temp copy + copy-back + {_VACUUM_FREE_RESERVE_BYTES >> 30} GiB "
+                f"reserve), {free / 2**30:.1f} GiB free; database left valid, not shrunk"
+            )
+            log(line)
+            return line
+    log("VACUUM...")
+    db.execute("VACUUM")
+    return None
+
+
+class NoRoomError(RuntimeError):
+    """The heavy prune transaction would not fit beside the database."""
+
+
+def prune_room(db: sqlite3.Connection) -> tuple[str, int, int] | None:
+    """(directory, need, free) for the heavy prune transaction; None for an
+    in-memory database. The transaction deletes rows across the file and
+    rebuilds the whole search index before it commits, and every page it
+    changes goes to the journal first. The need is taken as the file's size
+    plus the reserve: an estimate, unmeasured on the live store (a page
+    changed again after the page cache spilled is journalled twice)."""
+    db_file = db.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
+    if not db_file:
+        return None
+    pages, page_size = db.execute(
+        "SELECT page_count, page_size FROM pragma_page_count(), pragma_page_size()"
+    ).fetchone()
+    d = os.path.dirname(db_file)
+    return d, pages * page_size + _VACUUM_FREE_RESERVE_BYTES, _free_bytes(d)
+
+
+def prune_refused(db: sqlite3.Connection) -> str | None:
+    """Why the heavy prune must not start now, as one loud line; None when it
+    fits. A refusal deletes nothing, so callers exit nonzero: the sessions
+    over retention are still there."""
+    room = prune_room(db)
+    if room is None or room[2] >= room[1]:
+        return None
+    d, need, free = room
+    return (
+        f"[DEGRADED] PRUNE REFUSED: its transaction needs {need / 2**30:.1f} GiB free on {d} "
+        f"(a journal up to the file's size + {_VACUUM_FREE_RESERVE_BYTES >> 30} GiB reserve), "
+        f"{free / 2**30:.1f} GiB free; nothing deleted"
+    )
+
+
 def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
     """Delete old sessions (FK-off, children-first, all tables), rebuild FTS,
     verify no NEW dangling refs, VACUUM. Raises (after ROLLBACK) on any
@@ -220,9 +346,10 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
         freelist, pages = db.execute(
             "SELECT freelist_count, page_count FROM pragma_freelist_count(), pragma_page_count()"
         ).fetchone()
+        skipped = None
         if pages and freelist / pages >= _VACUUM_FREELIST_FRACTION:
-            _log(f"VACUUM (freelist {freelist:,}/{pages:,} pages)...")
-            db.execute("VACUUM")
+            _log(f"VACUUM due (freelist {freelist:,}/{pages:,} pages)")
+            skipped = vacuum_if_room(db)
         else:
             _log(
                 f"VACUUM skipped (freelist {freelist:,}/{pages:,} pages below "
@@ -241,8 +368,12 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
             record_refs=refs,
             size_before_mb=size_before,
             size_after_mb=_db_size_mb(db),
+            vacuum_skipped=skipped,
         )
 
+    refused = prune_refused(db)  # before anything is touched
+    if refused:
+        raise NoRoomError(refused)
     db.execute("PRAGMA foreign_keys=OFF")  # only legal outside a transaction
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -282,8 +413,7 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
         raise RuntimeError(f"integrity_check after prune: {integ}")
     db.execute("ANALYZE events")
     db.execute("ANALYZE runs")
-    _log("VACUUM...")
-    db.execute("VACUUM")
+    skipped = vacuum_if_room(db)
     truncate_wal(db)
     _log(f"done ({time.monotonic() - t0:.0f}s total)")
 
@@ -298,4 +428,5 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
         record_refs=counts["record_refs"],
         size_before_mb=size_before,
         size_after_mb=_db_size_mb(db),
+        vacuum_skipped=skipped,
     )

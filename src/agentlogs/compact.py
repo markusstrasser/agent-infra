@@ -95,9 +95,9 @@ def apply_compact_status_payloads(db: sqlite3.Connection) -> CompactPlan:
         )
         db.execute(f"UPDATE events SET payload_json = NULL WHERE {_TEXT_BACKED_WHERE}")
         db.commit()
-        db.execute("VACUUM")
+        from agentlogs.prune import truncate_wal, vacuum_if_room
+        vacuum_if_room(db)
         db.commit()
-        from agentlogs.prune import truncate_wal
         truncate_wal(db)
     plan.size_after_mb = _db_size_mb(db)
     return plan

@@ -206,8 +206,8 @@ def apply_repair(
     after = int(db.execute("SELECT COUNT(*) FROM record_refs").fetchone()[0])
     db.execute("ANALYZE record_refs")
     if vacuum:
-        log("[repair] VACUUM reclaiming legacy pages...")
-        db.execute("VACUUM")
+        from .prune import vacuum_if_room
+        vacuum_if_room(db, log=lambda message: log(f"[repair] {message}"))
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
     if integrity != "ok":

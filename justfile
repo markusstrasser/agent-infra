@@ -758,6 +758,12 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
     need=$(( $(stat -f %z "$DB") * 3 / 2 / 1048576 ))
     free=$(df -m "{{dest}}" | awk 'NR==2 {print $4}')
     [ "$free" -gt "$need" ] || { echo "FAIL: dest free ${free}MB < need ${need}MB (disk preflight)" >&2; exit 1; }
+    # Internal-disk preflight, before the snapshot: prune refuses (exit 3) when
+    # its transaction's journal would not fit beside the DB, and a refused run is
+    # not stamped, so each mount would redo the 8 GiB snapshot first
+    # (2026-11-24: prune + VACUUM took 15 GiB free to 0.5, ENOSPC, rerun on mount).
+    uv run agentlogs prune --keep-days "{{keep_days}}" --check-room --no-lock \
+        || { echo "FAIL: no room beside $DB for prune (disk preflight)" >&2; exit 1; }
     out="{{dest}}/agentlogs-$(date +%Y-%m-%d).db"
     echo "[$(date +%H:%M:%S)] snapshot: .backup -> $out"
     sqlite3 "$DB" ".backup '$out'"
@@ -790,7 +796,13 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
     CODEX_DB="$HOME/.codex/state_5.sqlite"
     if [ -f "$CODEX_DB" ]; then
         trimmed=$(sqlite3 -cmd ".timeout 30000" "$CODEX_DB" "UPDATE threads SET title=substr(title,1,10000), first_user_message=substr(first_user_message,1,10000), preview=substr(preview,1,10000) WHERE LENGTH(preview)>10000 OR LENGTH(first_user_message)>10000 OR LENGTH(title)>10000; SELECT changes();")
-        if [ "$trimmed" -gt 0 ]; then sqlite3 -cmd ".timeout 30000" "$CODEX_DB" "VACUUM;"; fi
+        if [ "$trimmed" -gt 0 ]; then
+            # Same gate as agentlogs' own VACUUM: two copies of the file plus 4 GiB.
+            cneed=$(( $(stat -f %z "$CODEX_DB") * 2 / 1048576 + 4096 ))
+            cfree=$(df -m "$(dirname "$CODEX_DB")" | awk 'NR==2 {print $4}')
+            if [ "$cfree" -gt "$cneed" ]; then sqlite3 -cmd ".timeout 30000" "$CODEX_DB" "VACUUM;"
+            else echo "[DEGRADED] codex state_5.sqlite VACUUM skipped: free ${cfree}MB < need ${cneed}MB" >&2; fi
+        fi
         echo "codex state_5.sqlite: trimmed $trimmed oversized thread rows"
     fi
     touch "$HOME/.claude/logs/agentlogs-archive.ok"

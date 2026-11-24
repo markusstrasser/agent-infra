@@ -173,6 +173,9 @@ def _make_parser() -> argparse.ArgumentParser:
     s_prune.add_argument("--wait-seconds", type=float, default=30.0,
                          help="Block up to this long for the indexer lock before giving up "
                               "(default: 30; automation behind the 2h indexer should pass ~1800)")
+    s_prune.add_argument("--check-room", action="store_true",
+                         help="Only check that the prune transaction fits beside the DB: "
+                              "exit 3 with the reason when --yes would refuse, else 0")
 
     s_compact = sub.add_parser(
         "compact",
@@ -650,6 +653,14 @@ def cmd_prune(args) -> int:
             no_lock=args.no_lock,
             timeout_s=getattr(args, "wait_seconds", 30.0),
         ) as db:
+            if args.check_room:
+                over = pr.plan_prune(db, args.keep_days).sessions
+                refused = pr.prune_refused(db) if over else None
+                if refused:
+                    print(refused, file=sys.stderr)
+                    return 3
+                print(f"room ok: {over:,} sessions over retention")
+                return 0
             if not args.apply:
                 plan = pr.plan_prune(db, args.keep_days)
                 print(f"[dry-run] keep_days={plan.keep_days}  cutoff={plan.cutoff}")
@@ -668,7 +679,13 @@ def cmd_prune(args) -> int:
                   f"file_touches={plan.file_touches:,} record_refs={plan.record_refs:,}")
             print(f"  db size: {plan.size_before_mb:,.0f} MB -> "
                   f"{plan.size_after_mb:,.0f} MB (reclaimed {reclaimed:,.0f} MB)")
+            if plan.vacuum_skipped:
+                print(f"  {plan.vacuum_skipped}")
             return 0
+    except pr.NoRoomError as e:
+        # Same class as the lock skip below: nothing was pruned, so exit 3.
+        print(f"{e} (exit 3)", file=sys.stderr)
+        return 3
     except IndexerLockBusy:
         # Skipped work is NOT done work: exit 3 so automation can't read a
         # lock-contended no-op as a successful prune (false-all-clear class,

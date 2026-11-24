@@ -105,10 +105,8 @@ def apply_trim(db: sqlite3.Connection) -> TrimPlan:
     if integ != "ok":
         raise RuntimeError(f"integrity_check after trim: {integ}")
 
-    _log("VACUUM...")
-    db.execute("VACUUM")
-
-    from .prune import truncate_wal
+    from .prune import truncate_wal, vacuum_if_room
+    vacuum_if_room(db, log=_log)
     truncate_wal(db)
 
     plan.size_after_mb = _db_size_mb(db)

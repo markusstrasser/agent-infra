@@ -85,3 +85,24 @@ def test_ingest_predicate_matches_backfill():
         assert trim_payload({"isImage": True}, kind, None) is not None
     # unlisted kind with text → key-level trim only, payload survives
     assert trim_payload({"in": 5}, "token_usage", "t") is not None
+
+
+def test_compact_skips_vacuum_without_room(tmp_path, monkeypatch):
+    """2026-11-24: an ungated VACUUM filled the disk. NULLing still lands; the
+    VACUUM is skipped with a loud line and the freed pages stay free."""
+    from agentlogs import prune as pr
+
+    db = _db(tmp_path)
+    db.executemany(
+        "INSERT INTO events VALUES (?, 'status_update', NULL, ?)",
+        [(100 + i, '{"spin": "' + "x" * 10000 + '"}') for i in range(300)],
+    )
+    db.commit()
+    monkeypatch.setattr(pr, "_free_bytes", lambda path: 0, raising=False)
+
+    apply_compact_status_payloads(db)
+
+    assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0, "VACUUM ran on a full disk"
+    assert db.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='status_update' AND payload_json IS NOT NULL"
+    ).fetchone()[0] == 0
