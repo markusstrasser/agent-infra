@@ -468,6 +468,19 @@ def _receipt_targets(line: str, host_date: str, earlier: dict[tuple[str, str], l
     return None if strong and earlier.get(strong) else []
 
 
+def _cites_stamp(line: str, host_date: str, stamp: tuple[str, str]) -> bool:
+    """True when *line* names *stamp* (date + clock time) among its timestamp references."""
+    for m in _HUMAN_STAMP_RE.finditer(line):
+        if m.group("y") and not m.group("md"):
+            continue
+        h, mi = m.group("hm").split(":")
+        key = (f"{m.group('y') or host_date[:4]}-{m.group('md') or host_date[5:]}",
+               f"{int(h):02d}:{mi}")
+        if key == stamp:
+            return True
+    return False
+
+
 def _human_blocks(text: str) -> list[HumanBlock]:
     """Every dated HUMAN.md block with its derived status (one grammar for reader + writer).
     Receipts are attributed file-wide: a receipt that names an earlier ask closes that ask
@@ -481,16 +494,19 @@ def _human_blocks(text: str) -> list[HumanBlock]:
     for n, (i, end) in enumerate(spans):
         dm = _HUMAN_DATE_RE.search(titles[n])
         host_date = dm.group(0) if dm else ""
+        host_stamp = _human_stamp(titles[n])
         for j, line in enumerate(lines[i + 1 : end]):
             inline = _HUMAN_INLINE_RECEIPT_RE.search(line)
             if not (_HUMAN_CONSUMED_RE.match(line) or inline):
                 continue
             targets = _receipt_targets(line, host_date, earlier, titles) if host_date else []
-            if targets is None:
-                continue
-            for b in targets:
+            # A receipt that cites its host's own stamp closes the host too, even when it
+            # also names an earlier ask (genomics 2026-11-25: "consumed: … 01:28 — the 00:14
+            # block's receipt covers this" closed only the 00:14 ask and left 01:28 open).
+            own = bool(host_stamp) and _cites_stamp(line, host_date, host_stamp)
+            for b in targets or []:
                 receipts[b].append(float("inf"))
-            if not targets:
+            if not targets and targets is not None or own:
                 receipts[n].append(j)
         if (stamp := _human_stamp(titles[n])):
             earlier.setdefault(stamp, []).append(n)

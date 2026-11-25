@@ -425,6 +425,20 @@ def test_human_md_rollup_receipts_close_the_ask_they_name(tmp_path, monkeypatch)
     ]
 
 
+def test_human_md_receipt_citing_own_stamp_closes_its_host(tmp_path, monkeypatch):
+    """genomics 2026-11-25: a receipt naming both its host's stamp and an earlier ask's
+    stamp closed only the earlier ask, so the host stayed listed as open."""
+    text = ("## 2026-10-22 00:14 — dbNSFP needs your registration\n"
+            "- **Ask:** register and send the link.\n\n"
+            "## 2026-10-22 01:28 — dbNSFP: send the ZIP link\n"
+            "- Please request the ZIP link.\n"
+            "- consumed: 2026-11-25 dbNSFP ZIP 01:28 — superseded: the 00:14 block's "
+            "receipt covers this dbNSFP block.\n")
+    monkeypatch.setattr(qv, "HUMAN_MD_ROOT", _mk_projects(tmp_path, genomics=text))
+    result = qv.collect_questions(tmp_path)
+    assert [q.prompt for q in result.questions] == []
+
+
 def test_human_md_unclosed_fence_does_not_swallow_later_asks(tmp_path, monkeypatch):
     text = ("## 2026-06-28 — log\n```bash\nrun thing\n\n"
             "## 2026-06-29 10:00 — Ask: keep the archive?\nbody\n")
