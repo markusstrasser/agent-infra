@@ -159,7 +159,7 @@ def test_doctor_surfaces_incomplete_accounting(monkeypatch, subtotal, expected):
     import doctor
 
     monkeypatch.setattr(doctor, "run", lambda *args, **kwargs: json.dumps({
-        "metered_total_usd": subtotal, "metered_calls": 2,
+        "metered_total_usd": subtotal, "metered_calls": 2, "daily_cap_usd": 20,
         "cost_complete": False, "unknown_cost_calls": 1,
     }))
     assert doctor.check_metered_spend()[0].status == expected
