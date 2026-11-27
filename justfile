@@ -772,14 +772,30 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
             || { echo "FAIL: no room beside $DB for prune after the raw-file archive (disk preflight)" >&2; exit 1; }
     fi
     out="{{dest}}/agentlogs-$(date +%Y-%m-%d).db"
-    echo "[$(date +%H:%M:%S)] snapshot: agentlogs snapshot -> $out"
-    uv run agentlogs snapshot "$out" --wait-seconds 1800
-    echo "[$(date +%H:%M:%S)] integrity_check on snapshot..."
-    ok=$(sqlite3 -cmd "PRAGMA cache_size = -524288;" "$out" "PRAGMA integrity_check;")
-    [ "$ok" = "ok" ] || { echo "FAIL: integrity_check on archive: $ok" >&2; rm -f "$out"; exit 1; }
-    n=$(sqlite3 "$out" "SELECT COUNT(*) FROM sessions;")
-    echo "[$(date +%H:%M:%S)] zstd..."
-    zstd -T0 -q --rm -f "$out"
+    # Stage + verify on internal NVMe when headroom allows (2.5x DB + 8 GiB):
+    # cuts 10 GB snapshot + integrity_check from ~35 min over USB to ~90s and
+    # writes only the compressed ~2.6 GB .zst to the external SSD.
+    db_mb=$(( $(stat -f %z "$DB") / 1048576 ))
+    local_free_mb=$(df -m "$(dirname "$DB")" | awk 'NR==2 {print $4}')
+    stage_need_mb=$(( db_mb * 5 / 2 + 8192 ))
+    if [ "$local_free_mb" -gt "$stage_need_mb" ]; then
+        stage="$(dirname "$DB")/.agentlogs-snapshot-$$.db"
+        trap 'rm -f "$stage" "$out.zst.tmp" "$HOME/.claude/logs/agentlogs-archive.lock"' EXIT
+        echo "[$(date +%H:%M:%S)] snapshot + verify on local NVMe -> $stage"
+        uv run agentlogs snapshot "$stage" --wait-seconds 1800 --verify
+        n=$(sqlite3 "$stage" "SELECT COUNT(*) FROM sessions;")
+        echo "[$(date +%H:%M:%S)] zstd -> $out.zst (sessions=$n)..."
+        zstd -T0 -q -f "$stage" -o "$out.zst.tmp"
+        rm -f "$stage"
+        zstd -t -q "$out.zst.tmp"
+        mv -f "$out.zst.tmp" "$out.zst"
+    else
+        echo "[$(date +%H:%M:%S)] snapshot + verify on dest -> $out"
+        uv run agentlogs snapshot "$out" --wait-seconds 1800 --verify
+        n=$(sqlite3 "$out" "SELECT COUNT(*) FROM sessions;")
+        echo "[$(date +%H:%M:%S)] zstd..."
+        zstd -T0 -q --rm -f "$out"
+    fi
     echo "[$(date +%H:%M:%S)] archived: $out.zst (sessions=$n, integrity=ok)"
     echo "[$(date +%H:%M:%S)] prune (keep_days={{keep_days}})..."
     uv run agentlogs prune --keep-days "{{keep_days}}" --yes --wait-seconds 1800

@@ -32,11 +32,29 @@ class SnapshotResult:
     dst_path: Path
     bytes_written: int
     elapsed_s: float
+    verified: bool = False
+    verify_elapsed_s: float = 0.0
 
 
 def _unlink_db_and_sidecars(path: Path) -> None:
     for suffix in ("", "-journal", "-wal", "-shm"):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
+def verify_sqlite_integrity(db_path: Path, *, cache_kb: int = 524_288) -> float:
+    """Run PRAGMA integrity_check on `db_path` with a large RAM cache; raise if not ok."""
+    t0 = time.monotonic()
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(f"PRAGMA cache_size = -{int(cache_kb)}")
+        con.execute("PRAGMA temp_store = MEMORY")
+        row = con.execute("PRAGMA integrity_check").fetchone()
+        ok = row[0] if row else None
+    finally:
+        con.close()
+    if ok != "ok":
+        raise RuntimeError(f"integrity_check failed on {db_path}: {ok}")
+    return time.monotonic() - t0
 
 
 def snapshot_db(
@@ -48,6 +66,8 @@ def snapshot_db(
     no_lock: bool = False,
     pages: int = -1,
     progress: Callable[[int, int, int], object] | None = None,
+    verify: bool = False,
+    verify_cache_kb: int = 524_288,
 ) -> SnapshotResult:
     """Copy `src_path` to `dst_path` under the single-writer indexer lock."""
     src_path = Path(src_path)
@@ -97,12 +117,32 @@ def snapshot_db(
             raise
 
         elapsed_s = time.monotonic() - t0
-        return SnapshotResult(
-            src_path=src_path,
-            dst_path=dst_path,
-            bytes_written=dst_path.stat().st_size,
-            elapsed_s=elapsed_s,
-        )
+        bytes_written = dst_path.stat().st_size
+
+    # Verify AFTER releasing indexer_lock so live indexers aren't blocked.
+    verify_elapsed_s = 0.0
+    if verify:
+        try:
+            verify_elapsed_s = verify_sqlite_integrity(
+                dst_path, cache_kb=verify_cache_kb
+            )
+        except Exception:
+            _unlink_db_and_sidecars(dst_path)
+            raise
+
+    return SnapshotResult(
+        src_path=src_path,
+        dst_path=dst_path,
+        bytes_written=bytes_written,
+        elapsed_s=elapsed_s,
+        verified=verify,
+        verify_elapsed_s=verify_elapsed_s,
+    )
 
 
-__all__ = ["IndexerLockBusy", "SnapshotResult", "snapshot_db"]
+__all__ = [
+    "IndexerLockBusy",
+    "SnapshotResult",
+    "snapshot_db",
+    "verify_sqlite_integrity",
+]

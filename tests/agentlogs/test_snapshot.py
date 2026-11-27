@@ -103,3 +103,24 @@ def test_snapshot_holds_indexer_lock_during_backup(tmp_path: Path):
     # Lock is released once snapshot returns.
     with indexer_lock(lock_file, timeout_s=0.0):
         pass
+
+
+def test_snapshot_verify_passes_and_deletes_corrupt_target(tmp_path: Path, monkeypatch):
+    src = tmp_path / "live.db"
+    dst = tmp_path / "snap.db"
+    _make_wal_db(src).close()
+
+    rc = cli_main(["--db", str(src), "snapshot", str(dst), "--no-lock", "--verify"])
+    assert rc == 0
+    assert dst.exists()
+
+    # Positive control: failed integrity_check raises AND removes the corrupt snapshot.
+    def _fail_verify(db_path: Path, *, cache_kb: int = 524_288) -> float:
+        raise RuntimeError(f"integrity_check failed on {db_path}: corrupt")
+
+    monkeypatch.setattr(snap, "verify_sqlite_integrity", _fail_verify)
+    bad_dst = tmp_path / "bad_snap.db"
+    with pytest.raises(RuntimeError, match="integrity_check failed"):
+        snap.snapshot_db(src, bad_dst, no_lock=True, verify=True)
+    assert not bad_dst.exists()
+

@@ -209,6 +209,8 @@ def _make_parser() -> argparse.ArgumentParser:
                             help="Skip the single-writer indexer lock (debug only)")
     s_snapshot.add_argument("--wait-seconds", type=float, default=1800.0,
                             help="Block up to this long for the indexer lock (default: 1800)")
+    s_snapshot.add_argument("--verify", action="store_true",
+                            help="Run PRAGMA integrity_check on the finished snapshot (outside the lock)")
 
     s_maintain = sub.add_parser(
         "maintain-stores",
@@ -891,6 +893,7 @@ def cmd_snapshot(args) -> int:
             args.dest,
             timeout_s=args.wait_seconds,
             no_lock=args.no_lock,
+            verify=args.verify,
         )
     except snap.IndexerLockBusy:
         print(
@@ -900,7 +903,8 @@ def cmd_snapshot(args) -> int:
         )
         return 3
     mb = res.bytes_written / 1_048_576
-    print(f"[snapshot] {res.dst_path} ({mb:,.1f} MB in {res.elapsed_s:.1f}s)")
+    suffix = f", integrity=ok in {res.verify_elapsed_s:.1f}s" if res.verified else ""
+    print(f"[snapshot] {res.dst_path} ({mb:,.1f} MB in {res.elapsed_s:.1f}s{suffix})")
     return 0
 
 
