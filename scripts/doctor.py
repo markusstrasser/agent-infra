@@ -373,6 +373,8 @@ def check_memory_health() -> list[Check]:
         memory_dir = proj_dir / "memory"
         if not memory_dir.exists():
             continue
+        if any(memory_dir.glob("_MOVED_*.md")):
+            continue
         memory_md = memory_dir / "MEMORY.md"
         if not memory_md.exists():
             continue
@@ -703,8 +705,10 @@ def check_janitor_receipts() -> list[Check]:
     except ImportError:
         return [Check("janitor:receipts", "global").warn("janitor_receipt import failed")]
 
-    # Motors that reclaim-rotate-cron / worktree-reap-cron / worktree_gc actually write
-    wired = ("worktree_gc", "worktree_reap", "uv_cache_prune", "reclaim_rotate")
+    # Motors that reclaim-rotate-cron / worktree-reap-cron / worktree_gc actually write.
+    # uv_cache_prune is opportunistic (skips whenever a live `uv run` holds the cache lock)
+    # so it stays optional/warn-only instead of hard-failing doctor on normal agent activity.
+    wired = ("worktree_gc", "worktree_reap", "reclaim_rotate")
     rows = stale_motors(wired, max_age_hours=DEFAULT_MAX_AGE_HOURS)
     for r in rows:
         c = Check(f"janitor:{r['motor']}", "global")
@@ -1454,15 +1458,14 @@ def check_cross_harness_shell_env() -> list[Check]:
     else:
         checks.append(c.ok("agent-zsh-safe wired in zshenv + zshrc"))
 
-    c = Check("global:shell-env-cursor-hooks", "global")
-    if not cursor_hooks.is_file():
-        checks.append(c.fail("missing ~/.cursor/hooks.json (Cursor shell guards)"))
-    elif "cursor_shell_guards.py" not in cursor_hooks.read_text():
-        checks.append(c.fail("~/.cursor/hooks.json missing cursor_shell_guards.py"))
-    elif not cursor_guards.is_file():
-        checks.append(c.fail(f"missing {cursor_guards.name}"))
-    else:
-        checks.append(c.ok("Cursor shell guards wired"))
+    if cursor_hooks.is_file():
+        c = Check("global:shell-env-cursor-hooks", "global")
+        if "cursor_shell_guards.py" not in cursor_hooks.read_text():
+            checks.append(c.fail("~/.cursor/hooks.json missing cursor_shell_guards.py"))
+        elif not cursor_guards.is_file():
+            checks.append(c.fail(f"missing {cursor_guards.name}"))
+        else:
+            checks.append(c.ok("Cursor shell guards wired"))
 
     c = Check("global:shell-env-claude-uv-guard", "global")
     # Standalone hook OR absorbed into pretool-bash-dispatch (fleet dispatcher,

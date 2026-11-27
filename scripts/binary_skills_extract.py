@@ -31,6 +31,7 @@ from pathlib import Path
 #   "Verification is runtime observation",
 #   "The verdict is table stakes"                    gone 2.1.246 -> the
 #       verify-skill description anchor below
+#   "diagnose frozen/slow Claude Code sessions"      gone 2.1.332
 MARKERS = [
     b"Flag runtime-correctness bugs visible from the hunk alone",
     b"You are reviewing for **correctness bugs**",
@@ -40,7 +41,6 @@ MARKERS = [
     b"REFUTED** only when constructible from the code",
     b"Phase 2 \\u2014 Verify",
     b"Phase 3 \\u2014 Sweep for gaps",
-    b"diagnose frozen/slow Claude Code sessions",
     b"Constructing a Hook (with verification)",
     b"// deep-research: Scope",
     b"Adversarial Claim Verifier",

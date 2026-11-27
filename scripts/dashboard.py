@@ -449,14 +449,27 @@ def print_epistemic_panel(cutoff: datetime):
     if not recent:
         return
 
+    pushback = [m for m in recent if m.get("metric") == "pushback_index"]
+    lint = [m for m in recent if m.get("metric") == "epistemic_lint"]
+    safe = [m for m in recent if m.get("metric") == "safe_lite_eval"]
+    trace = [m for m in recent if m.get("metric") == "trace_faithfulness"]
+    traj = [m for m in recent if m.get("metric") == "tool_trajectory"]
+    if not (pushback or lint or safe or trace or traj):
+        return
+
     print()
     print(f"{'=' * 50}")
     print("  Epistemic Health")
     print(f"{'=' * 50}")
     print()
 
+    if traj:
+        latest = traj[-1]
+        types = latest.get("task_types") or {}
+        top_t = ", ".join(f"{k}={v}" for k, v in sorted(types.items(), key=lambda x: -x[1])[:4])
+        print(f"  Tool trajectory:    {latest.get('total_sessions', 0)} sessions ({top_t}), alerts={latest.get('alerts', 0)}")
+
     # Latest pushback index
-    pushback = [m for m in recent if m.get("metric") == "pushback_index"]
     if pushback:
         latest = pushback[-1]
         rate = latest.get("overall_rate", 0)
@@ -469,7 +482,6 @@ def print_epistemic_panel(cutoff: datetime):
             print(f"    by project: {', '.join(parts)}")
 
     # Latest lint results
-    lint = [m for m in recent if m.get("metric") == "epistemic_lint"]
     if lint:
         latest = lint[-1]
         unsourced = latest.get("unsourced_claims", 0)
@@ -483,7 +495,6 @@ def print_epistemic_panel(cutoff: datetime):
             print(f"    top types: {', '.join(parts)}")
 
     # Latest SAFE-lite eval
-    safe = [m for m in recent if m.get("metric") == "safe_lite_eval"]
     if safe:
         latest = safe[-1]
         precision = latest.get("factual_precision")
@@ -496,7 +507,6 @@ def print_epistemic_panel(cutoff: datetime):
             print(f"  SAFE-lite:          {checked} claims checked, no judged results")
 
     # Latest trace-faithfulness results
-    trace = [m for m in recent if m.get("metric") == "trace_faithfulness"]
     if trace:
         latest = trace[-1]
         faith = latest.get("faithfulness_score")
