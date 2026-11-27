@@ -772,8 +772,8 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
             || { echo "FAIL: no room beside $DB for prune after the raw-file archive (disk preflight)" >&2; exit 1; }
     fi
     out="{{dest}}/agentlogs-$(date +%Y-%m-%d).db"
-    echo "[$(date +%H:%M:%S)] snapshot: .backup -> $out"
-    sqlite3 "$DB" ".backup '$out'"
+    echo "[$(date +%H:%M:%S)] snapshot: agentlogs snapshot -> $out"
+    uv run agentlogs snapshot "$out" --wait-seconds 1800
     echo "[$(date +%H:%M:%S)] integrity_check on snapshot..."
     ok=$(sqlite3 "$out" "PRAGMA integrity_check;")
     [ "$ok" = "ok" ] || { echo "FAIL: integrity_check on archive: $ok" >&2; rm -f "$out"; exit 1; }

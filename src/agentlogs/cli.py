@@ -200,6 +200,16 @@ def _make_parser() -> argparse.ArgumentParser:
     s_trim.add_argument("--wait-seconds", type=float, default=30.0,
                         help="Block up to this long for the indexer lock (default: 30)")
 
+    s_snapshot = sub.add_parser(
+        "snapshot",
+        help="Write a consistent standalone SQLite snapshot under the indexer lock",
+    )
+    s_snapshot.add_argument("dest", type=Path, help="Output SQLite snapshot path")
+    s_snapshot.add_argument("--no-lock", action="store_true",
+                            help="Skip the single-writer indexer lock (debug only)")
+    s_snapshot.add_argument("--wait-seconds", type=float, default=1800.0,
+                            help="Block up to this long for the indexer lock (default: 1800)")
+
     # lifecycle-reindex — rebuild the RSI-lifecycle edge table -------------
     s_lc = sub.add_parser(
         "lifecycle-reindex",
@@ -857,6 +867,28 @@ def cmd_lifecycle_reindex(args) -> int:
     return 0
 
 
+def cmd_snapshot(args) -> int:
+    from . import snapshot as snap
+
+    try:
+        res = snap.snapshot_db(
+            _resolve_db_path(args),
+            args.dest,
+            timeout_s=args.wait_seconds,
+            no_lock=args.no_lock,
+        )
+    except snap.IndexerLockBusy:
+        print(
+            "another indexer/writer is running; NOT snapshotted (exit 3) — "
+            "retry or raise --wait-seconds",
+            file=sys.stderr,
+        )
+        return 3
+    mb = res.bytes_written / 1_048_576
+    print(f"[snapshot] {res.dst_path} ({mb:,.1f} MB in {res.elapsed_s:.1f}s)")
+    return 0
+
+
 _COMMANDS = {
     "index": cmd_index,
     "repair-provenance": cmd_repair_provenance,
@@ -865,6 +897,7 @@ _COMMANDS = {
     "prune": cmd_prune,
     "compact": cmd_compact,
     "trim": cmd_trim,
+    "snapshot": cmd_snapshot,
     "search": cmd_search,
     "show": cmd_show,
     "recent": cmd_recent,
