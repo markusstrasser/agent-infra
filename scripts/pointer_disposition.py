@@ -98,6 +98,9 @@ def lookup(url: str) -> dict | None:
 
 
 def lookup_many(urls: list[str]) -> list[dict]:
+    latest_by_key: dict[str, dict] = {}
+    for row in _load():
+        latest_by_key[normalize_url(row.get("url", ""))] = row
     out: list[dict] = []
     seen: set[str] = set()
     for u in urls:
@@ -105,7 +108,7 @@ def lookup_many(urls: list[str]) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        row = lookup(key)
+        row = latest_by_key.get(key)
         if row:
             out.append(row)
         else:
