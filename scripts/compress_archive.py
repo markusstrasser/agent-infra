@@ -30,8 +30,10 @@ import sys
 import time
 from pathlib import Path
 
+from agentlogs.vendors import archive_vendor_names
+
 DEFAULT_ROOT = Path("/Volumes/2TBPNY/agentlogs-archive")
-VENDORS = ("claude", "codex", "cursor", "agy")
+VENDORS = archive_vendor_names()
 TMP_SUFFIX = ".afsc-tmp"
 MIN_BYTES = 8192  # below one compression chunk the saving is noise
 

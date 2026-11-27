@@ -822,13 +822,17 @@ def check_agentlogs_session_roles(db_path: Path | None = None) -> list[Check]:
     now = datetime.now(timezone.utc)
     window = ((now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S"),
               (now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S"))
+    from agentlogs.vendors import role_tracked_vendors
+
+    tracked = role_tracked_vendors()
+    placeholders = ", ".join("?" for _ in tracked)
     try:
         con = open_db_ro(db_path)
         rows = con.execute(
             "SELECT vendor, COUNT(*), SUM(session_role IS NULL) FROM sessions "
-            "WHERE vendor IN ('claude', 'codex', 'cursor', 'agy') AND start_ts >= ? AND start_ts < ? "
+            f"WHERE vendor IN ({placeholders}) AND start_ts >= ? AND start_ts < ? "
             "GROUP BY vendor",
-            window,
+            (*tracked, *window),
         ).fetchall()
     except Exception as exc:  # noqa: BLE001 — health check must not crash doctor
         return [c.warn(f"unreadable: {str(exc)[:80]}")]

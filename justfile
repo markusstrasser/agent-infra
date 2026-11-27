@@ -775,7 +775,7 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
     echo "[$(date +%H:%M:%S)] snapshot: agentlogs snapshot -> $out"
     uv run agentlogs snapshot "$out" --wait-seconds 1800
     echo "[$(date +%H:%M:%S)] integrity_check on snapshot..."
-    ok=$(sqlite3 "$out" "PRAGMA integrity_check;")
+    ok=$(sqlite3 -cmd "PRAGMA cache_size = -524288;" "$out" "PRAGMA integrity_check;")
     [ "$ok" = "ok" ] || { echo "FAIL: integrity_check on archive: $ok" >&2; rm -f "$out"; exit 1; }
     n=$(sqlite3 "$out" "SELECT COUNT(*) FROM sessions;")
     echo "[$(date +%H:%M:%S)] zstd..."
@@ -796,23 +796,17 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
     # APFS-transparent compression of the newly archived raw files (~4.8x; readers unchanged).
     echo "[$(date +%H:%M:%S)] compress archived raw files..."
     PYTHONUNBUFFERED=1 uv run python3 scripts/compress_archive.py --root "{{dest}}" --apply
-    # Codex state DB: codex stores the FULL first user message 3x per thread row
-    # (title / first_user_message / preview — up to 1MB EACH; 5.5GB by 2026-07-14).
-    # Truncate the display fields in place; full transcripts live in the rollout
-    # files (and our archive). VACUUM only when rows were actually trimmed.
-    CODEX_DB="$HOME/.codex/state_5.sqlite"
-    if [ -f "$CODEX_DB" ]; then
-        trimmed=$(sqlite3 -cmd ".timeout 30000" "$CODEX_DB" "UPDATE threads SET title=substr(title,1,10000), first_user_message=substr(first_user_message,1,10000), preview=substr(preview,1,10000) WHERE LENGTH(preview)>10000 OR LENGTH(first_user_message)>10000 OR LENGTH(title)>10000; SELECT changes();")
-        if [ "$trimmed" -gt 0 ]; then
-            # Same gate as agentlogs' own VACUUM: two copies of the file plus 4 GiB.
-            cneed=$(( $(stat -f %z "$CODEX_DB") * 2 / 1048576 + 4096 ))
-            cfree=$(df -m "$(dirname "$CODEX_DB")" | awk 'NR==2 {print $4}')
-            if [ "$cfree" -gt "$cneed" ]; then sqlite3 -cmd ".timeout 30000" "$CODEX_DB" "VACUUM;"
-            else echo "[DEGRADED] codex state_5.sqlite VACUUM skipped: free ${cfree}MB < need ${cneed}MB" >&2; fi
-        fi
-        echo "codex state_5.sqlite: trimmed $trimmed oversized thread rows"
-    fi
+    # Vendor local-store maintenance (Codex state_5 + thread_history_1, OpenCode
+    # opencode.db archive-before-prune + >14d undo snapshots, plus future harnesses
+    # registered in src/agentlogs/vendors.py).
+    echo "[$(date +%H:%M:%S)] maintain vendor local stores..."
+    uv run agentlogs maintain-stores --apply --dest "{{dest}}" --keep-days "{{keep_days}}"
     touch "$HOME/.claude/logs/agentlogs-archive.ok"
+
+# Standalone vendor-store maintenance (dry-run by default; pass --apply to execute).
+[group('sessions')]
+agentlogs-maintain *args:
+    uv run agentlogs maintain-stores {{args}}
 
 # launchd entry: weekly AND on every volume mount. The Sunday 03:30 run alone failed
 # for weeks (2TBPNY unmounted at that hour) and the live DB grew to 57d of a 30d

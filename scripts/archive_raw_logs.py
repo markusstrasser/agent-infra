@@ -29,20 +29,15 @@ import shutil
 import time
 from pathlib import Path
 
+from agentlogs.vendors import raw_log_vendors
+
 HOME = Path.home()
 DEFAULT_DEST = Path("/Volumes/2TBPNY/agentlogs-archive")
 DEFAULT_KEEP_DAYS = 14
 MANIFEST_NAME = "archive-manifest.jsonl"
 
-# vendor -> (base dir, glob the agentlogs adapter uses to discover sources).
-# Matching the adapter glob EXACTLY means we archive precisely the indexer's
-# enumeration set — nothing it doesn't scan, so the per-run cost actually drops.
-VENDORS: dict[str, tuple[Path, str]] = {
-    "claude": (HOME / ".claude" / "projects", "**/*.jsonl"),
-    "codex":  (HOME / ".codex" / "sessions", "**/*.jsonl"),
-    "cursor": (HOME / ".cursor" / "projects", "*/agent-transcripts/*/*.jsonl"),
-    "agy":    (HOME / ".gemini" / "antigravity-cli" / "brain", "*/.system_generated/logs/transcript*.jsonl"),
-}
+# Canonical vendor -> (base dir, adapter glob) registry lives in agentlogs.vendors.
+VENDORS: dict[str, tuple[Path, str]] = raw_log_vendors()
 
 
 def _ok(m): print(f"  ✓ {m}")

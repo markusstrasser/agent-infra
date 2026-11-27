@@ -210,6 +210,21 @@ def _make_parser() -> argparse.ArgumentParser:
     s_snapshot.add_argument("--wait-seconds", type=float, default=1800.0,
                             help="Block up to this long for the indexer lock (default: 1800)")
 
+    s_maintain = sub.add_parser(
+        "maintain-stores",
+        help="Run unified local-store retention and bloat cleanup across all registered vendors",
+    )
+    s_maintain.add_argument("--yes", "--apply", dest="apply", action="store_true",
+                            help="Execute maintenance (default: dry-run)")
+    s_maintain.add_argument("--dest", type=Path, default=Path("/Volumes/2TBPNY/agentlogs-archive"),
+                            help="Archive root for archive-before-prune snapshots")
+    s_maintain.add_argument("--keep-days", type=int, default=30,
+                            help="Retention window in days for vendor SQLite stores (default: 30)")
+    s_maintain.add_argument("--snapshot-keep-days", type=int, default=14,
+                            help="Retention window in days for vendor snapshot/undo dirs (default: 14)")
+    s_maintain.add_argument("--vendor", action="append",
+                            help="Limit to one or more vendors (repeatable; default: all)")
+
     # lifecycle-reindex — rebuild the RSI-lifecycle edge table -------------
     s_lc = sub.add_parser(
         "lifecycle-reindex",
@@ -889,6 +904,37 @@ def cmd_snapshot(args) -> int:
     return 0
 
 
+def cmd_maintain_stores(args) -> int:
+    from .stores import maintain_stores
+
+    results = maintain_stores(
+        dest=args.dest,
+        keep_days=args.keep_days,
+        snapshot_keep_days=args.snapshot_keep_days,
+        apply=args.apply,
+        vendors=set(args.vendor) if args.vendor else None,
+    )
+    refused = 0
+    total_saved = 0
+    for r in results:
+        before_mb = r.bytes_before / 1_048_576
+        after_mb = r.bytes_after / 1_048_576
+        saved_mb = r.bytes_saved / 1_048_576
+        total_saved += r.bytes_saved
+        extra = f" | {r.note}" if r.note else ""
+        if r.archive_path:
+            extra += f" | archive={r.archive_path}"
+        print(
+            f"[{r.status:<8}] {r.rule_name:<32} items={r.items:<7,} "
+            f"{before_mb:7.1f}MB -> {after_mb:7.1f}MB (save {saved_mb:6.1f}MB){extra}"
+        )
+        if r.status == "refused":
+            refused += 1
+    tag = "reclaimed" if args.apply else "estimated"
+    print(f"maintain-stores ({'apply' if args.apply else 'dry-run'}): {tag} {total_saved / 1_048_576:,.1f} MB")
+    return 3 if refused else 0
+
+
 _COMMANDS = {
     "index": cmd_index,
     "repair-provenance": cmd_repair_provenance,
@@ -898,6 +944,7 @@ _COMMANDS = {
     "compact": cmd_compact,
     "trim": cmd_trim,
     "snapshot": cmd_snapshot,
+    "maintain-stores": cmd_maintain_stores,
     "search": cmd_search,
     "show": cmd_show,
     "recent": cmd_recent,
