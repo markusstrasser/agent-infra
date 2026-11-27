@@ -622,3 +622,10 @@ def test_rsi_queue_depth_warn_positive_control(sandbox):
     n_rsi = len(queued)
     assert n_rsi >= mt.RSI_QUEUE_DEPTH_WARN
     assert (n_rsi >= mt.RSI_QUEUE_DEPTH_WARN) is True
+
+
+def test_gather_infra_usage_registers_module_for_dataclass_exec():
+    """Python 3.13 @dataclass + future annotations needs sys.modules[spec.name] registered."""
+    report = mt.gather_infra_usage()
+    assert report["error"] is None, f"infra_usage_check failed: {report['error']}"
+    assert isinstance(report["n_unadopted"], int)

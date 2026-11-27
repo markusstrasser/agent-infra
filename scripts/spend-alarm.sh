@@ -14,7 +14,7 @@
 # Anchor: agent-infra decisions/2026-06-25-metered-spend-funnel-enforcement.md.
 set -uo pipefail
 
-CAP="${SPEND_ALARM_CAP:-25}"
+CAP="${SPEND_ALARM_CAP:-10}"
 REPO="$HOME/Projects/agent-infra"
 LOG="$HOME/.claude/logs/spend-alarm.log"
 mkdir -p "$(dirname "$LOG")"

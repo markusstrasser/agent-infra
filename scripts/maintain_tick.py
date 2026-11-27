@@ -68,6 +68,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -549,6 +550,7 @@ def gather_infra_usage() -> dict:
             empty["error"] = "import spec failed"
             return empty
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         report = mod.run()
     except Exception as exc:  # noqa: BLE001 — fail-open for motor
@@ -767,6 +769,7 @@ def _run_grader_against(verifier: str, repo_path: Path) -> dict | None:
         if spec is None or spec.loader is None:
             return None
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         v = mod.grade(repo_path)
         return {"passed": bool(v["passed"]), "margin": v.get("margin"),

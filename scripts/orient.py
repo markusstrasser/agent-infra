@@ -49,7 +49,6 @@ MAP_DOCS = [
     ("GOALS.md", "what the system optimizes for (human-owned)"),
     ("system-architecture.md", "narrative: how the layers connect end-to-end"),
     (".claude/rules/codebase-map.md", "generated index: groups + hubs (auto-loaded); per-file detail on-demand in .claude/maps/"),
-    (".claude/overviews/source-overview.md", "generated module/flow map (injected at start)"),
 ]
 STALE_DAYS = 45  # narrative docs older than this get a staleness flag
 
@@ -163,7 +162,13 @@ def collect_maps() -> list[dict]:
         if not p.exists():
             rows.append({"doc": rel, "present": False, "desc": desc})
             continue
-        last = _git(REPO_ROOT, "log", "-1", "--format=%cs", "--", rel) or "?"
+        # Generated gitignored maps (like .claude/rules/codebase-map.md) have stale
+        # historical commits from before they were gitignored; use mtime when ignored.
+        is_ignored = bool(_git(REPO_ROOT, "check-ignore", rel))
+        if is_ignored:
+            last = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).date().isoformat()
+        else:
+            last = _git(REPO_ROOT, "log", "-1", "--format=%cs", "--", rel) or "?"
         age = _age_days(last)
         rows.append({
             "doc": rel, "present": True, "desc": desc,
