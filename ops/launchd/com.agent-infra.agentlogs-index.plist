@@ -38,6 +38,7 @@
 	<array>
 		<string>/Users/alien/.claude/projects</string>
 		<string>/Users/alien/.codex/sessions</string>
+		<string>/Users/alien/.gemini/antigravity-cli/brain</string>
 		<string>/Users/alien/.gemini/tmp</string>
 		<string>/Users/alien/.kimi/sessions</string>
 	</array>

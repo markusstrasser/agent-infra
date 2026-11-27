@@ -9,9 +9,10 @@ Each adapter module exports:
 
 from __future__ import annotations
 
-from . import claude, codex, cursor, gemini, kimi
+from . import agy, claude, codex, cursor, gemini, kimi
 
 ADAPTERS = {
+    "agy": agy,
     "claude": claude,
     "codex": codex,
     "cursor": cursor,
@@ -19,4 +20,4 @@ ADAPTERS = {
     "kimi": kimi,
 }
 
-__all__ = ["ADAPTERS", "claude", "codex", "cursor", "gemini", "kimi"]
+__all__ = ["ADAPTERS", "agy", "claude", "codex", "cursor", "gemini", "kimi"]

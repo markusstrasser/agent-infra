@@ -23,9 +23,12 @@ def test_new_session_without_role_warns(tmp_path):
     db = _db(tmp_path / "a.db", [
         ("claude", _ago(days=1), "operator"),
         ("cursor", _ago(days=1), None),  # a renamed stamp would look like this
+        ("agy", _ago(days=1), None),
     ])
     [check] = check_agentlogs_session_roles(db)
-    assert check.status == "warn" and "cursor 1/1" in check.message
+    assert check.status == "warn"
+    assert "cursor 1/1" in check.message
+    assert "agy 1/1" in check.message
 
 
 def test_fresh_and_old_nulls_are_expected(tmp_path):
@@ -33,6 +36,7 @@ def test_fresh_and_old_nulls_are_expected(tmp_path):
         ("claude", _ago(hours=1), None),  # parent transcript not indexed yet
         ("claude", _ago(days=40), None),  # transcript past retention
         ("codex", _ago(days=1), "dispatch"),
+        ("agy", _ago(days=1), "operator"),
         ("gemini", _ago(days=1), None),  # no origin stamp to read
     ])
     [check] = check_agentlogs_session_roles(db)

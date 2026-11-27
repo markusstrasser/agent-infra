@@ -41,6 +41,7 @@ VENDORS: dict[str, tuple[Path, str]] = {
     "claude": (HOME / ".claude" / "projects", "**/*.jsonl"),
     "codex":  (HOME / ".codex" / "sessions", "**/*.jsonl"),
     "cursor": (HOME / ".cursor" / "projects", "*/agent-transcripts/*/*.jsonl"),
+    "agy":    (HOME / ".gemini" / "antigravity-cli" / "brain", "*/.system_generated/logs/transcript*.jsonl"),
 }
 
 

@@ -113,8 +113,8 @@ _TOKEN_FIELD_MAP = {
     # column                 -> source-key aliases (first match wins per dict)
     "input_tokens":     ("input", "input_tokens", "prompt_tokens"),
     # cache_read: cheap re-read of a cached prefix (Anthropic cache_read_input_tokens,
-    # OpenAI/codex cached_input_tokens). Distinct from cache_write below.
-    "cached_tokens":    ("cached", "cached_input_tokens", "cached_tokens", "cache_read_input_tokens"),
+    # OpenAI/codex cached_input_tokens, Antigravity cache_read_tokens). Distinct from cache_write below.
+    "cached_tokens":    ("cached", "cached_input_tokens", "cached_tokens", "cache_read_input_tokens", "cache_read_tokens"),
     # cache_write: first-time write of a cacheable prefix (Anthropic only). Billed at
     # ~1.25x input, so it must NOT be folded into cached_tokens (~0.1x) or input.
     "cache_write_tokens": ("cache_creation_input_tokens", "cache_write_tokens"),

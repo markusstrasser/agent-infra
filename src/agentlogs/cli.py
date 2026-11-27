@@ -22,7 +22,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
+from .adapters import ADAPTERS
 from .db import DEFAULT_DB_PATH, connect
+
+ALL_VENDORS = tuple(ADAPTERS)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -38,7 +41,7 @@ def _make_parser() -> argparse.ArgumentParser:
 
     # index
     s_index = sub.add_parser("index", help="Ingest new sessions from all vendors")
-    s_index.add_argument("--vendor", action="append", choices=["claude", "codex", "cursor", "gemini", "kimi"],
+    s_index.add_argument("--vendor", action="append", choices=list(ALL_VENDORS),
                          help="Limit to one or more vendors (default: all)")
     s_index.add_argument("--limit-sources", type=int, default=None,
                          help="Cap sources per vendor (useful for smoke tests)")
@@ -242,7 +245,7 @@ def cmd_index(args) -> int:
     from . import index as ix
     from .gateway import IndexerLockBusy, write_gateway
 
-    vendors = args.vendor or ["claude", "codex", "cursor", "gemini", "kimi"]
+    vendors = args.vendor or list(ALL_VENDORS)
 
     def _run_all(db, reap: bool = False) -> int:
         if reap:

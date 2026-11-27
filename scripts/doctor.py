@@ -826,7 +826,7 @@ def check_agentlogs_session_roles(db_path: Path | None = None) -> list[Check]:
         con = open_db_ro(db_path)
         rows = con.execute(
             "SELECT vendor, COUNT(*), SUM(session_role IS NULL) FROM sessions "
-            "WHERE vendor IN ('claude', 'codex', 'cursor') AND start_ts >= ? AND start_ts < ? "
+            "WHERE vendor IN ('claude', 'codex', 'cursor', 'agy') AND start_ts >= ? AND start_ts < ? "
             "GROUP BY vendor",
             window,
         ).fetchall()

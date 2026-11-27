@@ -18,7 +18,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .adapters import claude, codex, cursor
+from .adapters import agy, claude, codex, cursor
 from .paths import PROJECTS_DIR
 
 
@@ -70,6 +70,12 @@ def _role(vendor: str, vendor_session_id: str, runs: dict[str, Run],
         if recorded is None:
             return None, "transcript path unknown"
         return cursor.session_role(Path(recorded), vendor_session_id), ""
+    if vendor == "agy":
+        recorded = next((path for path, _, _ in runs.values() if path), None)
+        if recorded is None:
+            return None, "transcript path unknown"
+        role = agy.session_role(Path(recorded), vendor_session_id)
+        return role, "no conversation summary or history"
     return None, "vendor records no origin"
 
 

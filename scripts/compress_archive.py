@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 DEFAULT_ROOT = Path("/Volumes/2TBPNY/agentlogs-archive")
-VENDORS = ("claude", "codex", "cursor")
+VENDORS = ("claude", "codex", "cursor", "agy")
 TMP_SUFFIX = ".afsc-tmp"
 MIN_BYTES = 8192  # below one compression chunk the saving is noise
 
@@ -80,7 +80,10 @@ def main() -> int:
     todo: list[Path] = []
     stray = 0
     for vendor in VENDORS:
-        for path in (args.root / vendor).rglob("*"):
+        vendor_dir = args.root / vendor
+        if not vendor_dir.is_dir():
+            continue
+        for path in vendor_dir.rglob("*"):
             if path.name.endswith(TMP_SUFFIX):
                 stray += 1
                 if args.apply:

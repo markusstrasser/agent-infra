@@ -484,17 +484,16 @@ def file_touches_from_tool(
 def extract_path_candidates(obj: Any) -> list[str]:
     paths: list[str] = []
     if isinstance(obj, dict):
-        for key in PATH_KEY_CANDIDATES:
-            if key in obj:
-                value = obj.get(key)
+        for key, value in obj.items():
+            lower_key = str(key).lower()
+            if lower_key in PATH_KEY_CANDIDATES:
                 if value not in (None, ""):
                     paths.append(str(value))
-        for key in LIST_PATH_KEY_CANDIDATES:
-            value = obj.get(key)
-            if isinstance(value, list):
-                for item in value:
-                    if item not in (None, ""):
-                        paths.append(str(item))
+            elif lower_key in LIST_PATH_KEY_CANDIDATES:
+                if isinstance(value, list):
+                    for item in value:
+                        if item not in (None, ""):
+                            paths.append(str(item))
         if "file" in obj and isinstance(obj["file"], dict):
             file_path = obj["file"].get("filePath") or obj["file"].get("path")
             if file_path:
