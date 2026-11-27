@@ -252,3 +252,47 @@ def test_single_vendor_registry_has_no_consumer_drift():
     assert archive_raw_logs.VENDORS == vendors.raw_log_vendors()
     assert compress_archive.VENDORS == vendors.archive_vendor_names()
     assert set(vendors.role_tracked_vendors()) == {"claude", "codex", "cursor", "agy"}
+
+
+def test_sqlite_retention_truncates_wal_and_waits_for_concurrent_writer(tmp_path: Path):
+    """Positive control for BEGIN IMMEDIATE + post-VACUUM wal_checkpoint(TRUNCATE).
+
+    Under default DEFERRED transactions, a concurrent writer holding a brief lock
+    triggers instant SQLITE_BUSY on read->write upgrade instead of waiting for
+    busy_timeout, and VACUUM in WAL mode leaves a full-DB-sized -wal until
+    checkpointed.
+    """
+    import threading
+
+    now = 1_800_000_000.0
+    codex_dir = tmp_path / ".codex"
+    db_path = codex_dir / "thread_history_1.sqlite"
+    _seed_codex_thread_history(db_path, now)
+    specs = vendors.default_vendor_specs(codex_dir=codex_dir, opencode_dir=tmp_path / "none")
+
+    lock_acquired = threading.Event()
+
+    def _brief_writer():
+        w = sqlite3.connect(db_path, isolation_level=None)
+        w.execute("BEGIN IMMEDIATE")
+        lock_acquired.set()
+        time.sleep(0.35)
+        w.execute("COMMIT")
+        w.close()
+
+    t = threading.Thread(target=_brief_writer)
+    t.start()
+    lock_acquired.wait(timeout=5.0)
+    try:
+        res = stores.maintain_stores(
+            specs, dest=tmp_path / "arch", apply=True, vendors={"codex"}, now=now
+        )
+    finally:
+        t.join(timeout=5.0)
+
+    th_res = next(r for r in res if r.rule_name == "codex:thread_history_1.prune")
+    assert th_res.status == "applied", th_res.note
+    assert th_res.bytes_after < th_res.bytes_before
+    wal = Path(f"{db_path}-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+

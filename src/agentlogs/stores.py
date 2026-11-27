@@ -82,19 +82,30 @@ def _dest_mounted(dest: Path) -> bool:
     return dest.parent.exists() or dest.exists()
 
 
+def _checkpoint_wal(con: sqlite3.Connection) -> None:
+    """Truncate WAL after VACUUM/UPDATE so reclaimed pages return to the OS immediately."""
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+
+
 def _vacuum_if_room(con: sqlite3.Connection, db_path: Path) -> tuple[bool, str]:
     size = db_path.stat().st_size if db_path.exists() else 0
     need = size * 2 + VACUUM_HEADROOM_BYTES
     free = _free_bytes(db_path.parent)
     if free <= need:
+        _checkpoint_wal(con)
         return (
             False,
             f"[DEGRADED] VACUUM skipped: free {free // 1_048_576}MB <= need {need // 1_048_576}MB",
         )
     try:
         con.execute("VACUUM")
+        _checkpoint_wal(con)
         return True, "vacuumed"
     except sqlite3.OperationalError as exc:
+        _checkpoint_wal(con)
         return False, f"[DEGRADED] VACUUM skipped (busy/locked): {exc}"
 
 
@@ -165,7 +176,11 @@ def _run_column_cap(
     where_clause = " OR ".join(f"LENGTH({c}) > :cap" for c in rule.columns)
     set_clause = ", ".join(f"{c} = substr({c}, 1, :cap)" for c in rule.columns)
 
-    con = sqlite3.connect(str(rule.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    con = sqlite3.connect(
+        str(rule.db_path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
     try:
         con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         count = int(
@@ -175,6 +190,9 @@ def _run_column_cap(
             ).fetchone()[0]
         )
         if count == 0:
+            if apply:
+                _checkpoint_wal(con)
+            after = _db_footprint_bytes(rule.db_path)
             return StoreActionResult(
                 vendor=vendor,
                 rule_name=rule.name,
@@ -182,7 +200,7 @@ def _run_column_cap(
                 status="noop",
                 items=0,
                 bytes_before=before,
-                bytes_after=before,
+                bytes_after=after,
             )
         if not apply:
             return StoreActionResult(
@@ -195,12 +213,29 @@ def _run_column_cap(
                 bytes_after=before,
                 note=f"would cap {count:,} rows at {rule.max_chars:,} chars",
             )
-        cur = con.execute(
-            f"UPDATE {rule.table} SET {set_clause} WHERE {where_clause}",
-            {"cap": rule.max_chars},
-        )
-        changed = cur.rowcount if cur.rowcount is not None else count
-        con.commit()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            cur = con.execute(
+                f"UPDATE {rule.table} SET {set_clause} WHERE {where_clause}",
+                {"cap": rule.max_chars},
+            )
+            changed = cur.rowcount if cur.rowcount is not None else count
+            con.execute("COMMIT")
+        except sqlite3.OperationalError as exc:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            return StoreActionResult(
+                vendor=vendor,
+                rule_name=rule.name,
+                kind="sqlite_column_cap",
+                status="degraded",
+                items=0,
+                bytes_before=before,
+                bytes_after=_db_footprint_bytes(rule.db_path),
+                note=f"[DEGRADED] UPDATE skipped (busy/locked): {exc}",
+            )
         vac_ok, vac_note = _vacuum_if_room(con, rule.db_path)
     finally:
         con.close()
@@ -242,14 +277,21 @@ def _run_sqlite_retention(
     cutoff = int(cutoff_s * 1000) if rule.cutoff_unit == "ms" else int(cutoff_s)
     before = _db_footprint_bytes(rule.db_path)
 
-    con = sqlite3.connect(str(rule.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    con = sqlite3.connect(
+        str(rule.db_path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
     try:
         con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         items = int(con.execute(rule.count_sql, {"cutoff": cutoff}).fetchone()[0])
+        if items == 0 and apply:
+            _checkpoint_wal(con)
     finally:
         con.close()
 
     if items == 0:
+        after = _db_footprint_bytes(rule.db_path)
         return StoreActionResult(
             vendor=vendor,
             rule_name=rule.name,
@@ -257,7 +299,7 @@ def _run_sqlite_retention(
             status="noop",
             items=0,
             bytes_before=before,
-            bytes_after=before,
+            bytes_after=after,
             note=f"0 records older than {effective_days}d",
         )
 
@@ -294,16 +336,44 @@ def _run_sqlite_retention(
             )
         archive_path = str(zst_path)
 
-    con = sqlite3.connect(str(rule.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    con = sqlite3.connect(
+        str(rule.db_path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
     try:
         con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         con.execute(f"PRAGMA foreign_keys = {'ON' if rule.use_foreign_keys else 'OFF'}")
+        # Populate any TEMP table statements BEFORE acquiring the write lock so
+        # slow scans don't block concurrent vendor writes, then acquire BEGIN
+        # IMMEDIATE so SQLite waits for busy_timeout instead of failing
+        # immediately on a DEFERRED read->write lock upgrade.
+        temp_stmts: list[str] = []
+        write_stmts: list[str] = []
+        in_writes = False
+        for stmt in rule.delete_sqls:
+            upper = stmt.lstrip().upper()
+            if not in_writes and (
+                upper.startswith("DROP TABLE IF EXISTS TEMP.")
+                or upper.startswith("CREATE TEMP TABLE")
+                or upper.startswith("INSERT INTO _PRUNE_")
+            ):
+                temp_stmts.append(stmt)
+            else:
+                in_writes = True
+                write_stmts.append(stmt)
         try:
-            for stmt in rule.delete_sqls:
+            for stmt in temp_stmts:
                 con.execute(stmt, {"cutoff": cutoff} if ":cutoff" in stmt else {})
-            con.commit()
+            con.execute("BEGIN IMMEDIATE")
+            for stmt in write_stmts:
+                con.execute(stmt, {"cutoff": cutoff} if ":cutoff" in stmt else {})
+            con.execute("COMMIT")
         except sqlite3.OperationalError as exc:
-            con.rollback()
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
             return StoreActionResult(
                 vendor=vendor,
                 rule_name=rule.name,
