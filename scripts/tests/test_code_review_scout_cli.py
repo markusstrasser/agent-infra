@@ -88,7 +88,7 @@ def test_exact_file_above_batch_budget_fails_loud(tmp_path: Path) -> None:
     result = run_scout(tmp_path, "--file", "pkg/too-large.py")
 
     assert result.returncode == 2
-    assert "selected limit=100000" in result.stderr
+    assert "per-file limit=100000" in result.stderr
     assert "pkg/too-large.py: 100001 bytes" in result.stderr
 
 
@@ -99,8 +99,8 @@ def test_exact_file_cannot_escape_project_root(tmp_path: Path) -> None:
 
     result = run_scout(tmp_path, "--file", "../outside.py")
 
-    assert result.returncode == 1
-    assert "must stay inside the project root" in result.stderr
+    assert result.returncode == 2
+    assert "outside the project root" in result.stderr
 
 
 def test_stat_failure_raises_coverage_error(

@@ -2256,6 +2256,7 @@ def dirty_work_on_default(
     *,
     expected_head: dict[str, object] | None = None,
     blocking_paths: list[str] | None = None,
+    _state_hold_checked: bool = False,
 ) -> bool:
     """Prove exact index AND working content for every locally changed path.
 
@@ -2272,7 +2273,7 @@ def dirty_work_on_default(
         default_identity = _default_identity(repo)
         if expected_head is not None and identity != expected_head:
             return False
-        if _worktree_state_hold(wt) or any(
+        if (not _state_hold_checked and _worktree_state_hold(wt)) or any(
             _hidden_work(wt, exclude_archived_caches=True)
         ):
             return False
@@ -2516,7 +2517,9 @@ def _audit_worktree(
         check_landing
         and not hold_reason
         and bool(tracked_dirty or untracked_work)
-        and dirty_work_on_default(repo, wt, blocking_paths=blocking_paths)
+        and dirty_work_on_default(
+            repo, wt, blocking_paths=blocking_paths, _state_hold_checked=True
+        )
     )
     return (
         WorktreeRow(

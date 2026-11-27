@@ -55,7 +55,7 @@ class RepoSuite:
 
 SUITES: tuple[RepoSuite, ...] = (
     RepoSuite("agent-infra", HOME / "Projects" / "agent-infra",
-              ("tests/", "scripts/tests/", "-m", "not slow")),
+              ("tests/", "scripts/tests/", "-m", "not slow", "-n", "auto")),
     # Deliberately NOT monitored:
     #   personal-phenome — the phenome repo is gone (last session 2026-07-06); its
     #     derived outputs live on under personal/life/research/phenome-{research,derived}.
