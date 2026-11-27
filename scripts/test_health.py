@@ -54,8 +54,11 @@ class RepoSuite:
 
 
 SUITES: tuple[RepoSuite, ...] = (
+    # Exclude the 570 real-git-repo worktree_gc integration tests (~1,500 CPU-s,
+    # caused 900s timeouts under launchd background QoS) and cap xdist at -n 4.
+    # Run `uv run pytest tests/test_worktree_gc*.py -n auto` directly when editing worktree_gc.py.
     RepoSuite("agent-infra", HOME / "Projects" / "agent-infra",
-              ("tests/", "scripts/tests/", "-m", "not slow", "-n", "auto")),
+              ("tests/", "scripts/tests/", "--ignore-glob=tests/test_worktree_gc*.py", "-m", "not slow", "-n", "4")),
     # Deliberately NOT monitored:
     #   personal-phenome — the phenome repo is gone (last session 2026-07-06); its
     #     derived outputs live on under personal/life/research/phenome-{research,derived}.
