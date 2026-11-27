@@ -52,7 +52,7 @@
     "id": "genomics-status",
     "project": "genomics",
     "prompt": "what is running in genomics",
-    "expected_visible": ["genomics:skill.genomics-status"],
+    "expected_visible": ["genomics:skill.genomics-pipeline"],
     "expected_planned": ["genomics:genomics-pipeline.lens.modal-live-state-truth"]
   }
 ]

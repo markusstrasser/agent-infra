@@ -261,7 +261,7 @@ GENOMICS_LENSES = {
     ),
     "genomics-pipeline.lens.modal-live-state-truth": (
         "modal-live-state-truth",
-        ".claude/skills/genomics-status/SKILL.md",
+        ".claude/skills/genomics-pipeline/SKILL.md",
     ),
     "genomics-pipeline.lens.primary-vcf-interval-query-proof": (
         "primary-vcf-interval-query-proof",
