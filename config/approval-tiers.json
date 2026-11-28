@@ -61,7 +61,6 @@
         "pretool-genomics-pythonpath-guard.py",
         "pretool-bare-modal-guard.py",
         "pretool-duckdb-quote-guard.sh",
-        "pretool-raw-openai-guard.sh",
         "pretool-noext-nongit-guard.sh",
         "pretool-timeout-modal-guard.sh",
         "pretool-monitor-pattern-guard.py"
@@ -91,8 +90,6 @@
         "pretool-heavy-load-guard.sh",
         "pretool-cost-awareness.sh",
         "pretool-companion-remind.sh",
-        "pretool-corpus-remind.sh",
-        "pretool-exa-context-guard.sh",
         "pretool-governance-edit-notice.sh",
         "pretool-research-provenance-warn.sh",
         "pretool-search-burst.sh",
