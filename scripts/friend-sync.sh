@@ -283,21 +283,6 @@ else
     skip "ops/launchd not found"
 fi
 
-# ── 4a. Cursor skills parity ────────────────────────────────────
-
-step "Cursor skills"
-AI_DIR="$PROJECTS/agent-infra"
-if [ -x "$AI_DIR/scripts/cursor-skills-sync.sh" ]; then
-    if [ "$DRY_RUN" = "1" ]; then
-        would "run cursor-skills-sync.sh"
-    else
-        bash "$AI_DIR/scripts/cursor-skills-sync.sh" | sed 's/^/  /'
-        ok "cursor skills synced"
-    fi
-else
-    skip "cursor-skills-sync.sh not found"
-fi
-
 # ── 4b. Codex parity (mirror .claude/ assets into Codex layers) ──
 
 step "Codex parity"

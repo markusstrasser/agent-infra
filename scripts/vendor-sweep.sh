@@ -21,10 +21,6 @@ echo "[vendor-sweep] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 2. Claude Code binary skill-prompt extraction (no-op if version unchanged)
 uv run python3 scripts/binary_skills_extract.py || echo "[vendor-sweep] binary_skills_extract returned non-zero (advisory)"
 
-# 2b. Cursor CLI built-in command extraction (backend-injected, not on disk —
-# harvested from the newest agent transcript carrying a <cursor_commands> block).
-uv run python3 scripts/cursor_commands_extract.py || echo "[vendor-sweep] cursor_commands_extract returned non-zero (advisory)"
-
 # 3. Commit any diffs on the narrow surveillance paths only.
 # docs/vendor/ is gitignored (local reference cache; freshness tracked by mtime).
 # Only binary-extracts/ is committed — the inter-version prompt diff is the

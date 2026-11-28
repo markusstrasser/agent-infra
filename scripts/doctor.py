@@ -1442,8 +1442,6 @@ def check_cross_harness_shell_env() -> list[Check]:
     zshenv = home / ".zshenv"
     zshrc = home / ".zshrc"
     agent_safe = PROJECTS_DIR / "skills" / "hooks" / "agent-zsh-safe.sh"
-    cursor_hooks = home / ".cursor" / "hooks.json"
-    cursor_guards = PROJECTS_DIR / "skills" / "hooks" / "cursor_shell_guards.py"
     claude_uv = PROJECTS_DIR / "skills" / "hooks" / "pretool-uv-python-guard.py"
 
     checks: list[Check] = []
@@ -1457,15 +1455,6 @@ def check_cross_harness_shell_env() -> list[Check]:
         checks.append(c.fail("~/.zshrc missing rc-phase agent-zsh-safe sourcing"))
     else:
         checks.append(c.ok("agent-zsh-safe wired in zshenv + zshrc"))
-
-    if cursor_hooks.is_file():
-        c = Check("global:shell-env-cursor-hooks", "global")
-        if "cursor_shell_guards.py" not in cursor_hooks.read_text():
-            checks.append(c.fail("~/.cursor/hooks.json missing cursor_shell_guards.py"))
-        elif not cursor_guards.is_file():
-            checks.append(c.fail(f"missing {cursor_guards.name}"))
-        else:
-            checks.append(c.ok("Cursor shell guards wired"))
 
     c = Check("global:shell-env-claude-uv-guard", "global")
     # Standalone hook OR absorbed into pretool-bash-dispatch (fleet dispatcher,

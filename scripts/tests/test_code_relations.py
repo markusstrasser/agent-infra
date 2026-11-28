@@ -59,11 +59,6 @@ def live_graph():
         ),
         ("scripts/orphan_check.py", "scripts/common/db.py", "imports"),
         (
-            "scripts/friend-sync.sh",
-            "scripts/cursor-skills-sync.sh",
-            "executes",
-        ),
-        (
             "justfile",
             "scripts/pre-commit-architecture-render.sh",
             "configures",

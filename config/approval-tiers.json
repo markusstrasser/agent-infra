@@ -74,7 +74,6 @@
         "pretool-subagent-gate.sh",
         "pretool-worktree-staleness-guard.py",
         "pretool-regression-dag-gate.sh",
-        "pretool-cursor-model-guard.py",
         "pretool-research-skill-gate.py",
         "pretool-subagent-settings-guard.py",
         "pretool-live-batch-edit-guard.py"
