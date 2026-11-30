@@ -33,7 +33,7 @@ CLOSE_QUEUE = Path.home() / ".claude" / "close-queue"
 # (which meta owns) so probe declarations don't require editing busy repos.
 CENTRAL_RULES = Path(__file__).resolve().parent.parent / "config" / "reflect-omission-rules.json"
 # Shadow scope: capture only on test-bed projects (plan 4d40085a + genomics 2026-06-15).
-TESTBED = {"intel", "agent-infra", "genomics", "arc-agi"}
+TESTBED = {"intel", "agent-infra", "genomics", "arc-agi", "arena"}
 
 # Correction tokens, split by strength so downstream clustering can weight them.
 _STRONG = [

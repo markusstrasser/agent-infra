@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""agy_hook_shim.py — run Claude-dialect hooks natively inside Antigravity (`agy`).
+
+Single-source parity layer mirroring `codex_hook_shim.py`: keeps every shared
+hook script under `~/Projects/skills/hooks/` and `~/Projects/agent-infra/scripts/`
+untouched while translating Antigravity's camelCase JSON contracts at runtime.
+
+Event translations (`agy` <-> Claude):
+  - PreToolUse    : `toolCall.{id,name,args}` -> `tool_name`, `tool_input`
+                    (run_command->Bash, read_file->Read, write_file->Write,
+                     edit_file->Edit, invoke_subagent->Agent);
+                    exit-2 / decision=block -> `{"decision":"deny","reason":...}`;
+                    updatedInput -> `{"decision":"allow","overwrite":...}`.
+  - PreInvocation : `lastUserInput` -> `UserPromptSubmit` (`prompt`/`user_message`),
+                    deduped by `(conversationId, sha256(lastUserInput))` so prompt
+                    hooks fire ONCE per new user message, not on every tool-loop
+                    model call! `additionalContext` -> `injectSteps` systemMessage.
+  - SessionStart  : runs startup hooks; stdout / `additionalContext` -> `injectSteps`.
+  - Stop          : `continuationActive` -> `stop_hook_active`; skips non-normal
+                    terminations; block/advisory -> `{"decision":"continue","reason":...}`.
+
+Usage in `~/.gemini/config/hooks.json`:
+    python3 /Users/alien/Projects/agent-infra/scripts/agy_hook_shim.py \
+      --event PreInvocation \
+      --run "python3 /Users/alien/Projects/agent-infra/scripts/gov_intake.py" \
+      --run "python3 /Users/alien/Projects/agent-infra/scripts/hooks/continuation-directive-guard.py" \
+      --run "python3 /Users/alien/Projects/agent-infra/scripts/hooks/operator-catch-reflex.py"
+
+Fail-open by design: any internal shim failure emits a safe allow / `{}` and exits 0.
+"""
+# Gov-ID: hook:agy_hook_shim
+# goal: share Claude/Codex hooks in Antigravity (agy) without duplicating scripts
+# verifier: scripts/test_agy_hook_shim.py
+# blast_radius: shared
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_TOOL_NAME_MAP = {
+    "run_command": "Bash",
+    "read_file": "Read",
+    "write_file": "Write",
+    "edit_file": "Edit",
+    "invoke_subagent": "Agent",
+}
+
+_REASON_KEYS = (
+    "reason",
+    "permissionDecisionReason",
+    "additionalContext",
+    "message",
+    "stopReason",
+)
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("AGY_HOOK_STATE_DIR", "/tmp/agy-hook-seen"))
+
+
+def _dedupe_pre_invocation(conversation_id: str, last_user_input: str, cmd_sig: str) -> bool:
+    """Return True if this `(conversationId, lastUserInput)` was already processed."""
+    if os.environ.get("AGY_HOOK_NO_DEDUPE") == "1":
+        return False
+    if not last_user_input.strip():
+        return True
+    safe_cid = "".join(c for c in (conversation_id or "default") if c.isalnum() or c in "-_")[:64]
+    key = hashlib.sha256(f"{cmd_sig}\n{last_user_input}".encode("utf-8", errors="replace")).hexdigest()
+    state_dir = _state_dir()
+    state_file = state_dir / f"{safe_cid}-{cmd_sig[:12]}.hash"
+    try:
+        if state_file.exists() and state_file.read_text(encoding="utf-8").strip() == key:
+            return True
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(key, encoding="utf-8")
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_cwd(payload: dict[str, Any]) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        return cwd
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str):
+        return ws[0]
+    return os.getcwd()
+
+
+def _translate_tool_call(tool_call: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    raw_name = str(tool_call.get("name") or "")
+    raw_args = tool_call.get("args")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    claude_name = _TOOL_NAME_MAP.get(raw_name, raw_name)
+    if raw_name == "run_command":
+        tool_input: dict[str, Any] = {"command": str(args.get("CommandLine") or "")}
+    elif raw_name == "read_file":
+        tool_input = {"file_path": str(args.get("Path") or "")}
+    elif raw_name == "write_file":
+        tool_input = {
+            "file_path": str(args.get("Path") or ""),
+            "content": str(args.get("Content") or ""),
+        }
+    elif raw_name == "edit_file":
+        tool_input = {
+            "file_path": str(args.get("Path") or ""),
+            "old_string": str(args.get("Target") or ""),
+            "new_string": str(args.get("Replacement") or ""),
+        }
+    elif raw_name == "invoke_subagent":
+        tool_input = {
+            "prompt": str(args.get("Prompt") or ""),
+            "description": str(args.get("Role") or ""),
+        }
+    else:
+        tool_input = dict(args)
+    return claude_name, tool_input, raw_name
+
+
+def _to_claude_envelope(event: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    session_id = str(payload.get("conversationId") or "agy-session")
+    cwd = _resolve_cwd(payload)
+    transcript = str(payload.get("transcriptPath") or "")
+    last_input = str(payload.get("lastUserInput") or "")
+
+    claude_event = "UserPromptSubmit" if event == "PreInvocation" else event
+    env: dict[str, Any] = {
+        "hook_event_name": claude_event,
+        "session_id": session_id,
+        "cwd": cwd,
+        "transcript_path": transcript,
+    }
+    raw_tool_name = ""
+    if event in ("PreToolUse", "PostToolUse"):
+        tc = payload.get("toolCall")
+        tc_dict = tc if isinstance(tc, dict) else {}
+        claude_name, tool_input, raw_tool_name = _translate_tool_call(tc_dict)
+        env["tool_name"] = claude_name
+        env["tool_input"] = tool_input
+        env["tool_use_id"] = str(tc_dict.get("id") or "")
+        if event == "PostToolUse" and "error" in payload:
+            env["error"] = payload.get("error")
+    elif event == "PreInvocation":
+        env["prompt"] = last_input
+        env["user_message"] = last_input
+    elif event == "Stop":
+        env["stop_hook_active"] = bool(payload.get("continuationActive", False))
+        env["stop_reason"] = str(payload.get("terminationReason") or "")
+    return env, raw_tool_name
+
+
+def _parse_json_maybe(text: str) -> dict[str, Any] | None:
+    s = text.strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def _extract_reason(stdout: str, stderr: str) -> str:
+    obj = _parse_json_maybe(stdout)
+    if obj:
+        for k in _REASON_KEYS:
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        hs = obj.get("hookSpecificOutput")
+        if isinstance(hs, dict):
+            for k in _REASON_KEYS:
+                v = hs.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    if stderr.strip():
+        return stderr.strip()
+    return stdout.strip()
+
+
+def _extract_advisory(stdout: str, allow_plain_text: bool) -> str:
+    text = stdout.strip()
+    if not text:
+        return ""
+    obj = _parse_json_maybe(text)
+    if obj is None:
+        return text if allow_plain_text else ""
+    parts: list[str] = []
+    hs = obj.get("hookSpecificOutput")
+    if isinstance(hs, dict):
+        ac = hs.get("additionalContext")
+        if isinstance(ac, str) and ac.strip():
+            parts.append(ac.strip())
+    for k in ("additionalContext", "systemMessage", "reason"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in parts:
+            parts.append(v.strip())
+    return "\n".join(parts)
+
+
+def _map_updated_input_to_overwrite(raw_tool_name: str, updated: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if raw_tool_name == "run_command" and isinstance(updated.get("command"), str):
+        out["CommandLine"] = updated["command"]
+    elif raw_tool_name in ("read_file", "write_file", "edit_file") and isinstance(
+        updated.get("file_path"), str
+    ):
+        out["Path"] = updated["file_path"]
+    return out
+
+
+def _run_hook(cmd: str, claude_env: dict[str, Any], timeout_s: float) -> tuple[int, str, str]:
+    sub_env = os.environ.copy()
+    sub_env["CLAUDE_SESSION_ID"] = str(claude_env.get("session_id") or "")
+    if "tool_name" in claude_env:
+        sub_env["CLAUDE_TOOL_NAME"] = str(claude_env["tool_name"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(claude_env),
+            text=True,
+            capture_output=True,
+            shell=True,
+            executable="/bin/bash",
+            timeout=timeout_s,
+            env=sub_env,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.SubprocessError):
+        return 0, "", ""
+
+
+def handle(
+    event: str,
+    commands: list[str],
+    payload: dict[str, Any],
+    *,
+    only_if_contains: str = "",
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    if not commands:
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
+    if event == "PreInvocation":
+        cmd_sig = hashlib.sha256("\0".join(commands).encode("utf-8")).hexdigest()
+        if _dedupe_pre_invocation(
+            str(payload.get("conversationId") or ""),
+            str(payload.get("lastUserInput") or ""),
+            cmd_sig,
+        ):
+            return {}
+
+    if event == "Stop":
+        if payload.get("continuationActive"):
+            return {}
+        term = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+        if term and term != "NO_TOOL_CALL":
+            return {}
+
+    claude_env, raw_tool_name = _to_claude_envelope(event, payload)
+
+    if only_if_contains and event == "PreToolUse":
+        haystack = json.dumps(claude_env.get("tool_input") or {}, ensure_ascii=False).lower()
+        if only_if_contains.lower() not in haystack:
+            return {"decision": "allow"}
+
+    advisories: list[str] = []
+    overwrite: dict[str, Any] = {}
+
+    for cmd in commands:
+        rc, stdout, stderr = _run_hook(cmd, claude_env, timeout_s)
+        obj = _parse_json_maybe(stdout)
+        hs = obj.get("hookSpecificOutput") if isinstance(obj, dict) else None
+
+        if event == "PreToolUse":
+            is_deny = (
+                rc == 2
+                or (isinstance(obj, dict) and obj.get("decision") in ("block", "deny"))
+                or (isinstance(hs, dict) and hs.get("permissionDecision") == "deny")
+            )
+            if is_deny:
+                reason = _extract_reason(stdout, stderr) or "Blocked by PreToolUse hook."
+                return {"decision": "deny", "reason": reason}
+            if isinstance(hs, dict) and isinstance(hs.get("updatedInput"), dict):
+                upd = hs["updatedInput"]
+                mapped = _map_updated_input_to_overwrite(raw_tool_name, upd)
+                if mapped:
+                    overwrite.update(mapped)
+                    # Chain mutation into subsequent commands in the same shim call.
+                    if "command" in upd and isinstance(claude_env.get("tool_input"), dict):
+                        claude_env["tool_input"]["command"] = upd["command"]
+            adv = _extract_advisory(stdout, allow_plain_text=False)
+            if adv:
+                advisories.append(adv)
+        elif event in ("PreInvocation", "SessionStart"):
+            adv = _extract_advisory(stdout, allow_plain_text=True)
+            if adv:
+                advisories.append(adv)
+        elif event == "Stop":
+            is_block = rc == 2 or (isinstance(obj, dict) and obj.get("decision") == "block")
+            adv = _extract_advisory(stdout, allow_plain_text=False)
+            if is_block:
+                reason = _extract_reason(stdout, stderr) or "Blocked by Stop hook."
+                return {"decision": "continue", "reason": reason}
+            if adv:
+                advisories.append(adv)
+
+    if event == "PreToolUse":
+        out: dict[str, Any] = {"decision": "allow"}
+        if overwrite:
+            out["overwrite"] = overwrite
+        if advisories:
+            out["reason"] = "\n\n".join(advisories)
+        return out
+
+    if event in ("PreInvocation", "SessionStart"):
+        if not advisories:
+            return {}
+        return {
+            "injectSteps": [
+                {"systemMessage": {"systemMessage": "\n\n".join(advisories)}}
+            ]
+        }
+
+    if event == "Stop":
+        if advisories:
+            return {"decision": "continue", "reason": "\n\n".join(advisories)}
+        return {}
+
+    return {}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run Claude-dialect hooks under agy.")
+    parser.add_argument(
+        "--event",
+        default="",
+        help="Override hookEventName (PreToolUse, PostToolUse, PreInvocation, SessionStart, Stop).",
+    )
+    parser.add_argument(
+        "--run",
+        action="append",
+        default=[],
+        help="Claude-dialect hook command to run (may be repeated).",
+    )
+    parser.add_argument(
+        "--only-if-contains",
+        default="",
+        help="For PreToolUse: fast-skip unless substring appears in translated tool_input.",
+    )
+    parser.add_argument("--timeout", type=float, default=10.0)
+    args = parser.parse_args(argv)
+
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except ValueError:
+        payload = {}
+
+    event = args.event or str(payload.get("hookEventName") or "")
+    try:
+        result = handle(
+            event,
+            args.run,
+            payload,
+            only_if_contains=args.only_if_contains,
+            timeout_s=args.timeout,
+        )
+    except Exception:  # noqa: BLE001 — fail-open boundary
+        result = {"decision": "allow"} if event == "PreToolUse" else {}
+
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
