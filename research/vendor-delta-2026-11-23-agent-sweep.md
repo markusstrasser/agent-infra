@@ -363,6 +363,30 @@ Probed in session 42b2ce11 on 2.1.330 with a sentinel path and a temporary dump 
 
 Consequence for our hooks: a read tracker cannot assume the content reached the model, since a script's read lands in a variable. The duplicate-read hooks now skip the existence probe and count only full reads since the file last changed (skills@fe31cf3, 14e25c9, e8812ea). Two sessions had drawn 115 and 99 duplicate-read warnings on one lane marker each from such wait loops.
 
+## Addendum 2026-11-30: headless Code Mode gate, CLI structured output, headless advisor
+
+Probed on Claude Code 2.1.332, codex-cli 0.171.0-alpha.13.2 and agy 1.5.20, all on subscription; stream files in the session scratchpad [DATA].
+
+**`claude -p` ignores the Code Mode variable in the process environment.** `env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude -p --debug …` prints: "Code Mode (experimental) isn't available: claude -p and Agent SDK apps get it only when CLAUDE_CODE_EXPERIMENTAL_CODE_MODE is in the env block of --settings (the SDK's settings option). Starting with the ordinary tools." Seven launches with the variable only in the environment (haiku and Opus, with and without llmx's permission flags and a lane-style `env -u` strip) all called `Bash` with `toolu_` ids. With `--settings '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}'` the stream shows each in-script call as a synthetic assistant `tool_use` with a `toolu_cc_` id, and `_parse_claude_json` (agent mode) returned the right final text. The changelog does not record when the gate arrived.
+
+Consequences: `lane`'s `LANE_CLAUDE_CODE_MODE=1` (skills `bin/lane:1140`) sets only the environment, so on 2.1.332 the worker runs classic tools and `test_lane.sh:641` passes because it checks the variable, not the tool shape. If the gate predates 2.1.330, the two headless "Code Mode" cost pairs earlier in this memo compared classic with classic [UNVERIFIED: their stream files were not kept]. The strips in llmx and `headless_pin_audit` are harmless but guard the wrong channel for `-p`.
+
+**Paired agent task, llmx agent flags** (Opus 5.5 high, read-only question over an llmx clone, `--output-format json --verbose --permission-prompts none --permission-mode bypassPermissions`, hooks on): classic $0.371 / 8 turns / 40 s and $0.350 / 7 / 30 s; Code Mode $0.252 / 8 / 22 s and $0.392 / 10 / 28 s. Same answer in all four. n=2 per arm with overlapping spreads: no measurable cost difference on a short read-only task.
+
+**Structured output now works on all three subscription CLIs; llmx still refuses it** (`cli_backends.py:347` returns "structured output not supported by CLI" for every CLI, from a codex 0.140 failure on 2026-06-18).
+
+| CLI | Probe | Result |
+|---|---|---|
+| claude | `claude -p --json-schema '<schema>' --output-format json` (haiku; also with `CLAUDE_LEAN_ARGS`) | `structured_output` holds the object; the answer comes through a `StructuredOutput` tool call, so `_parse_claude_json` refuses it ("final verbose assistant message … contained no text blocks"). A schema path must read `structured_output` |
+| codex | `codex exec --output-schema schema.json` | Works with an OpenAI-strict schema; one with an optional field and no `additionalProperties: false` fails with 400 `invalid_json_schema` ("'additionalProperties' is required to be supplied and to be false when strict is true"), which may be the June failure |
+| agy | `agy -p '<prompt>' --json-schema '<schema>' --output-format json` | `structured_output` holds the object. `-p` takes the next argument as the prompt, so the prompt must follow it |
+
+**`--advisor fable` works headless.** `claude -p --advisor fable --model claude-opus-5-5` with llmx's chat flags: `modelUsage` carries `claude-fable-5-2` (24,576 input tokens uncached, 540 output, $0.218 API-equivalent) beside Opus ($0.247), and the stream shows an `advisor` tool call. llmx has no pass-through.
+
+**llmx's non-lean claude chat path loads the user's MCP servers.** The same run's init listed `mcp__research__*` tools despite `--mcp-config '{"mcpServers":{}}'` (no `--strict-mcp-config`), and its first turn wrote 29,342 cache tokens; the lean schema probe wrote 1,175.
+
 ## Revisions
 
 - **2026-11-23 22:35 CST, addendum above: which fix stopped which warning.** The addendum read as if skills@fe31cf3 stopped the 115 and 99 warnings. Measured afterwards [DATA]: 397 of the 402 Read entries on `.done` markers in the two sessions (arena 819bc5a7, genomics dfaeff2a) are the `offset: 0, limit: 1` probe with a `repl_` id, so the cause is confirmed as `exists()` wait loops. All 453 `dup-read warn` rows on those markers carry the dispatcher's label and predate skills@14e25c9 (latest row 2026-11-23 12:22Z, commit 12:59Z); the tier that commit removed keyed on `path@offset` within 20 tool calls, which every 15-second poll satisfied. So 14e25c9 stopped those warnings. What fe31cf3 stops is the region hook counting the probe: four rows on one marker, two of them blocks at 6x and 7x. In the dispatcher the probe never counted toward the 3x warning or 4x block (its key carries the offset), so skipping it there only keeps the tracker file small. Commands: scratchpad `done_rows.py`, `done_shapes.py`, `git show 14e25c9`.
+
+- **2026-11-30, addendum above: headless Code Mode.** The 11-23 sections treat the environment variable as the switch for `claude -p`. On 2.1.332 it is not: `-p` takes Code Mode only from `--settings` env, so `lane`'s opt-in is a no-op and the earlier headless cost pairs may be classic against classic.
