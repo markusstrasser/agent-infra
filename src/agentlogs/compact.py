@@ -122,11 +122,16 @@ def apply_compact(db: sqlite3.Connection, chunk_rows: int = CHUNK_ROWS, log=_log
                 f"({plan.payload_bytes / 2**20:,.0f} MB), {plan.text_rows:,} texts capped "
                 f"({plan.text_bytes_saved / 2**20:,.0f} MB) ({time.monotonic() - t0:.0f}s)")
 
-    from .prune import truncate_wal, vacuum_if_room
+    from .prune import _VACUUM_FREELIST_FRACTION, truncate_wal, vacuum_if_room
     if plan.text_rows:
         log("merging search-index segments...")
         fts.optimize(db)
-    if plan.payload_rows or plan.text_rows:
+    # Gate on free pages, not on this run's changes: a rerun after a skipped
+    # or interrupted VACUUM changes nothing and must still shrink the file.
+    pages, freelist = db.execute(
+        "SELECT page_count, freelist_count FROM pragma_page_count(), pragma_freelist_count()"
+    ).fetchone()
+    if pages and freelist / pages >= _VACUUM_FREELIST_FRACTION:
         plan.vacuum_skipped = vacuum_if_room(db, log=log)
     truncate_wal(db)
     plan.size_after_mb = _db_size_mb(db)

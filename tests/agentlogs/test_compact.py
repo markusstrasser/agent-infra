@@ -101,6 +101,19 @@ def test_compact_skips_vacuum_without_room(tmp_path, monkeypatch):
     assert db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
 
 
+def test_a_rerun_after_a_skipped_vacuum_still_shrinks_the_file(tmp_path, monkeypatch):
+    db = _db(tmp_path, n=400)
+    monkeypatch.setattr(pr, "_free_bytes", lambda path: 0, raising=False)
+    first = cp.apply_compact(db, log=lambda _m: None)
+    assert first.vacuum_skipped
+    monkeypatch.setattr(pr, "_free_bytes", lambda path: 1 << 50, raising=False)
+    second = cp.apply_compact(db, log=lambda _m: None)
+    assert (second.payload_rows, second.text_rows) == (0, 0)
+    assert second.vacuum_skipped is None
+    assert second.size_after_mb < first.size_after_mb
+    assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+
 def test_compact_vacuums_when_there_is_room(tmp_path):
     db = _db(tmp_path, n=400)
     done = cp.apply_compact(db, log=lambda _m: None)

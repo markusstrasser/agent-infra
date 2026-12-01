@@ -801,6 +801,8 @@ def cmd_compact(args) -> int:
             reclaimed = plan.size_before_mb - (plan.size_after_mb or plan.size_before_mb)
             print(f"  db size: {plan.size_before_mb:,.0f} MB -> "
                   f"{plan.size_after_mb:,.0f} MB (reclaimed {reclaimed:,.0f} MB)")
+            if plan.vacuum_skipped:
+                print(f"  {plan.vacuum_skipped}; rerun compact once there is room")
             return 0
     except IndexerLockBusy:
         # Skipped work is not done work (same contract as prune).
