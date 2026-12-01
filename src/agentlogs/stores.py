@@ -72,6 +72,16 @@ def _db_footprint_bytes(db_path: Path) -> int:
     return total
 
 
+def _freelist_bytes(con: sqlite3.Connection) -> int:
+    """Pages already free inside the file; the rule's VACUUM returns them too."""
+    pages = con.execute("PRAGMA freelist_count").fetchone()[0]
+    return int(pages) * int(con.execute("PRAGMA page_size").fetchone()[0])
+
+
+def _dry_run_after(before: int, estimate: int) -> int:
+    return max(0, before - estimate)
+
+
 def _dest_mounted(dest: Path) -> bool:
     if dest.anchor == "/" and str(dest).startswith("/Volumes/"):
         parts = dest.parts
@@ -203,6 +213,15 @@ def _run_column_cap(
                 bytes_after=after,
             )
         if not apply:
+            trimmed = sum(
+                int(con.execute(
+                    f"SELECT COALESCE(SUM(LENGTH(CAST({c} AS BLOB)) "
+                    f"- LENGTH(CAST(substr({c}, 1, :cap) AS BLOB))), 0) "
+                    f"FROM {rule.table} WHERE LENGTH({c}) > :cap",
+                    {"cap": rule.max_chars},
+                ).fetchone()[0])
+                for c in rule.columns
+            )
             return StoreActionResult(
                 vendor=vendor,
                 rule_name=rule.name,
@@ -210,7 +229,7 @@ def _run_column_cap(
                 status="dry-run",
                 items=count,
                 bytes_before=before,
-                bytes_after=before,
+                bytes_after=_dry_run_after(before, trimmed + _freelist_bytes(con)),
                 note=f"would cap {count:,} rows at {rule.max_chars:,} chars",
             )
         try:
@@ -287,6 +306,10 @@ def _run_sqlite_retention(
         items = int(con.execute(rule.count_sql, {"cutoff": cutoff}).fetchone()[0])
         if items == 0 and apply:
             _checkpoint_wal(con)
+        estimate = 0
+        if items and not apply:
+            estimate = int(con.execute(rule.estimate_sql, {"cutoff": cutoff}).fetchone()[0])
+            estimate += _freelist_bytes(con)
     finally:
         con.close()
 
@@ -314,7 +337,7 @@ def _run_sqlite_retention(
             status="dry-run",
             items=items,
             bytes_before=before,
-            bytes_after=before,
+            bytes_after=_dry_run_after(before, estimate),
             note=note,
         )
 

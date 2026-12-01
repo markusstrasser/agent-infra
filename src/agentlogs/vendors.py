@@ -54,6 +54,9 @@ class SqliteRetentionRule:
     db_path: Path
     count_sql: str
     delete_sqls: tuple[str, ...]
+    # Bytes of row payload the delete would free (:cutoff bound), for the dry-run
+    # estimate. Required so a new rule cannot silently report "save 0 MB".
+    estimate_sql: str
     cutoff_unit: Literal["s", "ms"] = "ms"
     archive_before_prune: bool = False
     archive_subdir: str = ""
@@ -133,6 +136,16 @@ def default_vendor_specs(
             "DELETE FROM thread_realtime_items WHERE thread_id IN (SELECT thread_id FROM _prune_threads)",
             "DROP TABLE IF EXISTS temp._prune_threads",
         ),
+        estimate_sql=(
+            "WITH doomed AS ("
+            "  SELECT thread_id FROM thread_items "
+            "  GROUP BY thread_id HAVING MAX(created_at_ms) < :cutoff"
+            ") SELECT "
+            "  (SELECT COALESCE(SUM(LENGTH(CAST(item_json AS BLOB))), 0) FROM thread_items "
+            "   WHERE thread_id IN (SELECT thread_id FROM doomed)) "
+            "+ (SELECT COALESCE(SUM(LENGTH(CAST(item_json AS BLOB))), 0) FROM thread_realtime_items "
+            "   WHERE thread_id IN (SELECT thread_id FROM doomed))"
+        ),
         cutoff_unit="ms",
         archive_before_prune=False,
         archive_subdir="codex",
@@ -170,6 +183,27 @@ def default_vendor_specs(
                 "DELETE FROM blob "
                 "WHERE NOT EXISTS (SELECT 1 FROM blob_ref WHERE blob_ref.hash = blob.hash)"
             ),
+        ),
+        estimate_sql=(
+            "WITH doomed AS ("
+            "  SELECT id FROM session_v2 WHERE time_updated < :cutoff "
+            "    AND id NOT IN ("
+            "      SELECT DISTINCT parent_id FROM session_v2 "
+            "      WHERE parent_id IS NOT NULL AND time_updated >= :cutoff)"
+            "), legacy AS (SELECT id FROM session WHERE time_updated < :cutoff) "
+            "SELECT "
+            "  (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM session_message "
+            "   WHERE session_id IN (SELECT id FROM doomed)) "
+            "+ (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM session_part "
+            "   WHERE session_id IN (SELECT id FROM doomed)) "
+            "+ (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM message "
+            "   WHERE session_id IN (SELECT id FROM legacy)) "
+            "+ (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM part "
+            "   WHERE session_id IN (SELECT id FROM legacy)) "
+            "+ (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM blob "
+            "   WHERE hash IN (SELECT hash FROM blob_ref WHERE session_id IN (SELECT id FROM doomed)) "
+            "     AND hash NOT IN (SELECT hash FROM blob_ref "
+            "                      WHERE session_id NOT IN (SELECT id FROM doomed)))"
         ),
         cutoff_unit="ms",
         archive_before_prune=True,

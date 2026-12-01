@@ -84,8 +84,13 @@ def _seed_opencode_db(db_path: Path, now_s: float) -> None:
             id TEXT PRIMARY KEY, project_id TEXT NOT NULL, time_updated INTEGER NOT NULL
         );
         CREATE TABLE message (
-            id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            data TEXT NOT NULL,
+            FOREIGN KEY (message_id) REFERENCES message(id) ON DELETE CASCADE
         );
         CREATE TABLE session_v2 (
             id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
@@ -93,6 +98,12 @@ def _seed_opencode_db(db_path: Path, now_s: float) -> None:
         );
         CREATE TABLE session_message (
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal),
+            FOREIGN KEY (message_id) REFERENCES session_message(id) ON DELETE CASCADE,
             FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
         );
         CREATE TABLE blob (hash TEXT PRIMARY KEY, data BLOB NOT NULL);
@@ -106,11 +117,12 @@ def _seed_opencode_db(db_path: Path, now_s: float) -> None:
     )
     con.execute("INSERT INTO project VALUES ('p1', '/repo')")
     con.execute("INSERT INTO session VALUES ('leg-old', 'p1', ?)", (old_ms,))
-    con.execute("INSERT INTO message VALUES ('lm1', 'leg-old')")
+    con.execute("INSERT INTO message (id, session_id) VALUES ('lm1', 'leg-old')")
 
     # Old standalone session (should be pruned)
     con.execute("INSERT INTO session_v2 VALUES ('old-sess', 'p1', NULL, ?)", (old_ms,))
     con.execute("INSERT INTO session_message VALUES ('m-old', 'old-sess', ?)", ("b" * 50_000,))
+    con.execute("INSERT INTO session_part VALUES ('m-old', 'old-sess', 0, ?)", ("p" * 20_000,))
     con.execute("INSERT INTO blob VALUES ('h-old', X'deadbeef')")
     con.execute("INSERT INTO blob_ref VALUES ('old-sess', 'm-old', 'h-old')")
 
@@ -136,6 +148,11 @@ def test_codex_column_cap_and_thread_history_prune(tmp_path: Path):
     dry = stores.maintain_stores(specs, dest=tmp_path / "arch", apply=False, vendors={"codex"}, now=now)
     assert [r.status for r in dry] == ["dry-run", "dry-run"]
     assert [r.items for r in dry] == [1, 1]
+    # Dry-run reports what the apply would free. Until 2026-12-01 both SQLite
+    # branches returned bytes_after=before, so every dry-run said "save 0 MB".
+    cap_est, history_est = (r.bytes_saved for r in dry)
+    assert cap_est >= 3 * 15_000  # three 25k columns capped to 10k
+    assert history_est >= 50_000  # the old thread's 50k item_json
 
     # Apply trims columns and prunes old thread across all 4 tables
     applied = stores.maintain_stores(specs, dest=tmp_path / "arch", apply=True, vendors={"codex"}, now=now)
@@ -175,6 +192,21 @@ def test_opencode_archive_before_prune_fails_closed_when_unmounted(tmp_path: Pat
     con = sqlite3.connect(oc_dir / "opencode.db")
     assert con.execute("SELECT COUNT(*) FROM session_v2").fetchone()[0] == 3
     con.close()
+
+
+def test_opencode_dry_run_estimates_pruned_payload(tmp_path: Path):
+    now = 1_800_000_000.0
+    oc_dir = tmp_path / "opencode"
+    _seed_opencode_db(oc_dir / "opencode.db", now)
+    specs = vendors.default_vendor_specs(codex_dir=tmp_path / "none", opencode_dir=oc_dir)
+
+    res = stores.maintain_stores(specs, dest=tmp_path / "arch", apply=False, vendors={"opencode"}, now=now)
+    db_res = next(r for r in res if r.rule_name == "opencode:opencode.db.prune")
+
+    assert db_res.status == "dry-run"
+    # old-sess only: 50,000-byte message + 20,000-byte part + its 4-byte blob.
+    # old-parent survives (recent child), so h-new and 'recent' are not counted.
+    assert db_res.bytes_saved == 70_004
 
 
 def test_opencode_archive_then_prune_and_dir_age_prune(tmp_path: Path):
