@@ -1,14 +1,23 @@
 """Tests for agentlogs compact (write-only payload reclaim: status_update + text-backed)."""
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from agentlogs.compact import (
     apply_compact_status_payloads,
+    plan_compact_inline_binary,
     plan_compact_status_payloads,
     plan_compact_text_backed_payloads,
 )
-from agentlogs.index import TEXT_BACKED_PAYLOADLESS_KINDS, trim_payload
+from agentlogs.index import TEXT_BACKED_PAYLOADLESS_KINDS, strip_inline_binary, trim_payload
+
+# The two shapes that held 1.6GB of base64 in agentlogs.db (2026-12-01).
+_B64 = "iVBORw0KGgoAAAANSUhEUgAA" + "QUJD" * 2000
+_FILE_SHAPE = {"type": "image", "file": {"base64": _B64, "type": "image/png",
+                                         "dimensions": {"originalWidth": 800}}}
+_MEDIA_SHAPE = {"media": [[{"type": "image", "source": {"type": "base64",
+                                                         "media_type": "image/png", "data": _B64}}]]}
 
 
 def _db(tmp_path) -> sqlite3.Connection:
@@ -106,3 +115,37 @@ def test_compact_skips_vacuum_without_room(tmp_path, monkeypatch):
     assert db.execute(
         "SELECT COUNT(*) FROM events WHERE kind='status_update' AND payload_json IS NOT NULL"
     ).fetchone()[0] == 0
+
+
+def test_strip_inline_binary_covers_both_claude_shapes():
+    for payload in (_FILE_SHAPE, _MEDIA_SHAPE):
+        out = json.dumps(strip_inline_binary(payload))
+        assert _B64 not in out
+        assert "base64 chars elided" in out
+    assert strip_inline_binary(_FILE_SHAPE)["file"]["type"] == "image/png"
+    # The ingest path applies it to text-empty tool_results, which keep a payload.
+    assert _B64 not in json.dumps(trim_payload(_FILE_SHAPE, "tool_result", ""))
+
+
+def test_strip_inline_binary_leaves_text_alone():
+    prose = "error: build failed at combat.rs:42, see log. " * 200
+    assert strip_inline_binary({"stdout": prose}) == {"stdout": prose}
+    short = "QUJD" * 10
+    assert strip_inline_binary({"data": short}) == {"data": short}
+
+
+def test_compact_backfills_inline_binary(tmp_path):
+    db = _db(tmp_path)
+    db.execute("INSERT INTO events VALUES (9, 'tool_result', '', ?)", (json.dumps(_MEDIA_SHAPE),))
+    db.execute("INSERT INTO events VALUES (10, 'user_message', 'hi', ?)", (json.dumps(_FILE_SHAPE),))
+    db.commit()
+
+    plan = plan_compact_inline_binary(db)
+    assert plan.rows == 2
+    assert plan.payload_bytes > 2 * len(_B64) - 1000
+
+    apply_compact_status_payloads(db)
+    for event_id in (9, 10):
+        payload = db.execute("SELECT payload_json FROM events WHERE event_id = ?", (event_id,)).fetchone()[0]
+        assert _B64 not in payload and "base64 chars elided" in payload
+    assert plan_compact_inline_binary(db).rows == 0

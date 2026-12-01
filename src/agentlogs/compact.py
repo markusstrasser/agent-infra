@@ -1,19 +1,23 @@
 """One-shot reclaim of write-only payload bloat in agentlogs.db.
 
-Two passes, mirroring the two ingest-side drops in index.trim_payload:
+Three passes, mirroring the ingest-side drops in index.trim_payload:
 - status_update payloads (never read; dropped at ingest since 2026-06-14)
 - text-backed payloads (tool_result/error/reasoning/tool_call envelopes whose
   content lives in events.text; dropped at ingest since 2026-07-14) — the kind
   set is LOADED from index.py, never re-stated, so ingest and backfill cannot
   disagree about what gets dropped. Rows with empty text keep their payload
-  (sole DB copy). Reversible only via re-index from JSONL.
+  (sole DB copy).
+- inline base64 inside kept payloads (image/PDF bytes), replaced by the same
+  index.strip_inline_binary that ingest applies (since 2026-12-01).
+Reversible only via re-index from JSONL.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 
-from .index import TEXT_BACKED_PAYLOADLESS_KINDS
+from .index import INLINE_BINARY_MIN_CHARS, TEXT_BACKED_PAYLOADLESS_KINDS, strip_inline_binary
 
 
 @dataclass
@@ -74,18 +78,55 @@ def plan_compact_text_backed_payloads(db: sqlite3.Connection) -> CompactPlan:
     )
 
 
+def _inline_binary_rewrites(db: sqlite3.Connection) -> list[tuple[str, int, int]]:
+    """(new payload_json, rowid, bytes saved) for each payload that still holds
+    inline base64. A short payload cannot hold a long base64 string, so the
+    length prefilter is exact, not a heuristic."""
+    out: list[tuple[str, int, int]] = []
+    for rowid, raw in db.execute(
+        "SELECT rowid, payload_json FROM events "
+        "WHERE payload_json IS NOT NULL AND LENGTH(payload_json) >= ?",
+        (INLINE_BINARY_MIN_CHARS,),
+    ):
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        stripped = strip_inline_binary(payload)
+        if stripped != payload:
+            new = json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))
+            out.append((new, rowid, len(raw) - len(new)))
+    return out
+
+
+def plan_compact_inline_binary(db: sqlite3.Connection) -> CompactPlan:
+    rewrites = _inline_binary_rewrites(db)
+    return CompactPlan(
+        kind="inline_binary",
+        rows=len(rewrites),
+        payload_bytes=sum(saved for _, _, saved in rewrites),
+        size_before_mb=_db_size_mb(db),
+    )
+
+
 def apply_compact_status_payloads(db: sqlite3.Connection) -> CompactPlan:
-    """Both write-only passes + one VACUUM. Name kept for the CLI's sake; the
-    returned plan aggregates status_update + text-backed rows/bytes."""
+    """All three write-only passes + one VACUUM. Name kept for the CLI's sake;
+    the returned plan aggregates the rows/bytes of every pass."""
     status = plan_compact_status_payloads(db)
     text_backed = plan_compact_text_backed_payloads(db)
+    rewrites = _inline_binary_rewrites(db)
     plan = CompactPlan(
-        kind="status_update+text_backed",
-        rows=status.rows + text_backed.rows,
-        payload_bytes=status.payload_bytes + text_backed.payload_bytes,
+        kind="status_update+text_backed+inline_binary",
+        rows=status.rows + text_backed.rows + len(rewrites),
+        payload_bytes=status.payload_bytes + text_backed.payload_bytes
+        + sum(saved for _, _, saved in rewrites),
         size_before_mb=status.size_before_mb,
     )
     if plan.rows:
+        db.executemany(
+            "UPDATE events SET payload_json = ? WHERE rowid = ?",
+            [(new, rowid) for new, rowid, _ in rewrites],
+        )
         db.execute(
             """
             UPDATE events

@@ -18,6 +18,7 @@ writer is rebuilt against the agentlogs schema:
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import sys
 import time
@@ -251,6 +252,30 @@ _PAYLOADLESS_KINDS = frozenset({"status_update"})
 TEXT_BACKED_PAYLOADLESS_KINDS = frozenset({"tool_result", "error", "reasoning", "tool_call"})
 
 
+# Inline binary (image/PDF bytes as base64) in kept payloads: 1.6GB of a 11.9GB
+# DB on 2026-12-01, mostly text-empty Claude tool_result payloads
+# (toolUseResult.file.base64, toolUseResult.media[][].source.data). Not
+# searchable, and the raw JSONL keeps the bytes. Any long string made only of
+# base64 characters is replaced with a size marker; prose never matches
+# (spaces and punctuation). Shared with the `agentlogs compact` backfill.
+INLINE_BINARY_MIN_CHARS = 4096
+_BASE64_CHARS = re.compile(r"[A-Za-z0-9+/=\r\n]+")
+
+
+def strip_inline_binary(payload: Any) -> Any:
+    if isinstance(payload, dict):
+        return {k: strip_inline_binary(v) for k, v in payload.items()}
+    if isinstance(payload, list):
+        return [strip_inline_binary(v) for v in payload]
+    if (
+        isinstance(payload, str)
+        and len(payload) >= INLINE_BINARY_MIN_CHARS
+        and _BASE64_CHARS.fullmatch(payload)
+    ):
+        return f"[{len(payload):,} base64 chars elided by agentlogs; raw JSONL keeps the bytes]"
+    return payload
+
+
 def trim_payload(payload: Any, kind: str | None = None, text: str | None = None) -> Any | None:
     """Drop payload that's redundant with dedicated columns or recoverable from the
     source JSONL (record_refs). Returns None when nothing of analytical value remains.
@@ -263,6 +288,7 @@ def trim_payload(payload: Any, kind: str | None = None, text: str | None = None)
         return None
     if kind in TEXT_BACKED_PAYLOADLESS_KINDS and text:
         return None
+    payload = strip_inline_binary(payload)
     if not isinstance(payload, dict):
         return payload
     kept = {k: v for k, v in payload.items() if k not in _REDUNDANT_PAYLOAD_KEYS}

@@ -838,7 +838,8 @@ def cmd_compact(args) -> int:
         with write_gateway(_resolve_db_path(args), no_lock=args.no_lock) as db:
             if not args.apply:
                 for plan in (cp.plan_compact_status_payloads(db),
-                             cp.plan_compact_text_backed_payloads(db)):
+                             cp.plan_compact_text_backed_payloads(db),
+                             cp.plan_compact_inline_binary(db)):
                     print(f"[dry-run] kind={plan.kind}  rows={plan.rows:,}  "
                           f"payload≈{plan.payload_bytes / 1_048_576:.1f} MB  "
                           f"db={plan.size_before_mb:,.0f} MB")
