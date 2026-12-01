@@ -96,7 +96,13 @@ def apply_migrations(db: sqlite3.Connection) -> list[int]:
                     "repair-provenance --yes`, then verify and atomically swap"
                 )
         statements = _split_sql(_read_migration(filename))
-        db.execute("BEGIN")
+        # IMMEDIATE takes the write lock before the version is re-read, so two
+        # processes that connect at once cannot both run a migration (the
+        # second would rerun DROP/CREATE statements on the migrated schema).
+        db.execute("BEGIN IMMEDIATE")
+        if int(db.execute("PRAGMA user_version").fetchone()[0]) >= version:
+            db.execute("ROLLBACK")
+            continue
         try:
             for stmt in statements:
                 db.execute(stmt)
