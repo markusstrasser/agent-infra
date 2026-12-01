@@ -126,7 +126,7 @@ def test_repair_canonicalizes_and_remaps_every_pointer(tmp_path: Path) -> None:
 
     # Normal migrated connections work after the explicit repair.
     reopened = agentlogs.connect(path)
-    assert agentlogs.current_version(reopened) == 11
+    assert agentlogs.current_version(reopened) == 12
     reopened.close()
 
 

@@ -12,7 +12,7 @@ from agentlogs import index as ix
 
 def test_fresh_db_reaches_head_version(tmp_path: Path) -> None:
     db = agentlogs.connect(tmp_path / "new.db")
-    assert agentlogs.current_version(db) == 11
+    assert agentlogs.current_version(db) == 12
     db.close()
 
 
@@ -115,7 +115,7 @@ def test_migrations_idempotent_on_reopen(tmp_path: Path) -> None:
     db1 = agentlogs.connect(path)
     db1.close()
     db2 = agentlogs.connect(path)
-    assert agentlogs.current_version(db2) == 11
+    assert agentlogs.current_version(db2) == 12
     db2.close()
 
 
@@ -181,3 +181,28 @@ def test_ingest_minimal_real_data(tmp_path: Path) -> None:
     ).fetchone()[0]
     assert unlinked == 0
     db.close()
+
+
+def test_every_fk_child_column_has_a_leading_index(tmp_path: Path) -> None:
+    """With foreign_keys=ON, a parent DELETE looks up child rows by the FK
+    column; with no index leading with it, that is a full child-table scan per
+    parent row. Unindexed file_touches.tool_call_id made a 2026-12-01
+    re-import scan 148k rows for each deleted tool_call (migration 012)."""
+    db = agentlogs.connect(tmp_path / "new.db")
+    missing = []
+    tables = [r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'"
+    )]
+    for table in tables:
+        leading = {r[1] for r in db.execute(f"PRAGMA table_info({table})") if r[5] == 1}
+        for idx in db.execute(f"PRAGMA index_list({table})"):
+            cols = [c[2] for c in db.execute(f"PRAGMA index_info({idx[1]})")]
+            if cols:
+                leading.add(cols[0])
+        for fk in db.execute(f"PRAGMA foreign_key_list({table})"):
+            seq, child_col = fk[1], fk[3]
+            if seq == 0 and child_col not in leading:
+                missing.append(f"{table}.{child_col} -> {fk[2]}")
+    db.close()
+    assert missing == []
