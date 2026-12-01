@@ -6,9 +6,11 @@ writer is rebuilt against the agentlogs schema:
   - No tool_calls.result_json write (column dropped — see Phase 0 findings)
   - Token counts (input/cached/output/reasoning/total) promoted from
     events.payload_json JSON into structured runs columns at ingest
-  - events.payload_json trimmed: text/kind/role/tool_call_id already live in
-    dedicated columns; payload carries only vendor-specific metadata that
-    doesn't have a column home
+  - events.payload_json is not written (2026-12-01): no query read it, it held
+    1.8 GB of the 10 GB store, and the raw JSONL keeps every byte. Token
+    counts are taken from the in-memory payload before the write
+  - events.text goes through textcap.cap_event_text: injected context and
+    tool output keep a head and a tail; the raw JSONL keeps the rest
   - events/tool_calls/file_touches tagged with import_id FK so re-imports under
     a new parser version can DELETE WHERE import_id IN (…)
   - session_uuid populated (canonical cross-vendor key)
@@ -18,7 +20,6 @@ writer is rebuilt against the agentlogs schema:
 from __future__ import annotations
 
 import hashlib
-import re
 import sqlite3
 import sys
 import time
@@ -75,6 +76,7 @@ def _scaled_source_timeout_s(path: Path, base_s: float) -> float:
 
 from .adapters import ADAPTERS
 from .adapters.common import DiscoveredSource, json_dumps
+from .textcap import cap_event_text
 
 SCHEMA_VERSION = "agentlogs.v1"
 
@@ -220,79 +222,6 @@ def aggregate_tokens(events: Iterable) -> dict[str, int]:
     if not (saw_summed or saw_cumulative):
         return {}
     return {key: summed[key] + cumulative[key] for key in _TOKEN_FIELD_MAP}
-
-
-# ---------------------------------------------------------------------------
-# Payload trimming
-# ---------------------------------------------------------------------------
-
-_REDUNDANT_PAYLOAD_KEYS = frozenset({
-    "text", "content",        # already in events.text
-    "role",                   # already in events.role
-    "tool_call_id",           # already in events.tool_call_id
-    "seq",                    # already in events.seq
-    "ts", "timestamp",        # already in events.ts
-    "results",                # verbatim tool_result array — recoverable from source JSONL via record_refs (740MB, never read)
-})
-
-# Event kinds whose payload carries zero analytical value — drop it entirely.
-# status_update = spinner text / queue-operation / remote-control banners; only ever
-# written, never read by any query/view/CLI (measured 2026-06-14: 86K rows / 360MB write-only).
-_PAYLOADLESS_KINDS = frozenset({"status_update"})
-
-# Kinds whose payload is an envelope around content that already lives in events.text
-# (or in the structured tool_calls table): tool_result = {stdout,stderr,flags} dup of
-# text; error = call_id/passthrough metadata (text always carries the message, 0/33,717
-# empty 2026-07-14); reasoning = codex encrypted_content, cryptographically unreadable;
-# tool_call = args dup of tool_calls rows. Consumer audit 2026-07-14: zero readers of
-# events.payload_json for any kind (only writers + compact itself). Drop ONLY when text
-# is non-empty — for the rare text-empty tool_result (2,312 rows, image/structured
-# results) the payload is the sole DB copy and is kept. Raw JSONL is source of truth
-# either way. Shared with the `agentlogs compact` backfill — one definition.
-TEXT_BACKED_PAYLOADLESS_KINDS = frozenset({"tool_result", "error", "reasoning", "tool_call"})
-
-
-# Inline binary (image/PDF bytes as base64) in kept payloads: 1.6GB of a 11.9GB
-# DB on 2026-12-01, mostly text-empty Claude tool_result payloads
-# (toolUseResult.file.base64, toolUseResult.media[][].source.data). Not
-# searchable, and the raw JSONL keeps the bytes. Any long string made only of
-# base64 characters is replaced with a size marker; prose never matches
-# (spaces and punctuation). Shared with the `agentlogs compact` backfill.
-INLINE_BINARY_MIN_CHARS = 4096
-_BASE64_CHARS = re.compile(r"[A-Za-z0-9+/=\r\n]+")
-
-
-def strip_inline_binary(payload: Any) -> Any:
-    if isinstance(payload, dict):
-        return {k: strip_inline_binary(v) for k, v in payload.items()}
-    if isinstance(payload, list):
-        return [strip_inline_binary(v) for v in payload]
-    if (
-        isinstance(payload, str)
-        and len(payload) >= INLINE_BINARY_MIN_CHARS
-        and _BASE64_CHARS.fullmatch(payload)
-    ):
-        return f"[{len(payload):,} base64 chars elided by agentlogs; raw JSONL keeps the bytes]"
-    return payload
-
-
-def trim_payload(payload: Any, kind: str | None = None, text: str | None = None) -> Any | None:
-    """Drop payload that's redundant with dedicated columns or recoverable from the
-    source JSONL (record_refs). Returns None when nothing of analytical value remains.
-
-    - For payloadless kinds (status_update), drop the whole payload — pure metadata bloat.
-    - For text-backed kinds, drop the whole payload when text carries the content.
-    - Otherwise drop the redundant top-level keys (text/content/results/... live elsewhere).
-    """
-    if kind in _PAYLOADLESS_KINDS:
-        return None
-    if kind in TEXT_BACKED_PAYLOADLESS_KINDS and text:
-        return None
-    payload = strip_inline_binary(payload)
-    if not isinstance(payload, dict):
-        return payload
-    kept = {k: v for k, v in payload.items() if k not in _REDUNDANT_PAYLOAD_KEYS}
-    return kept if kept else None
 
 
 # ---------------------------------------------------------------------------
@@ -554,14 +483,13 @@ def _upsert_event(db, row, record_ref_id, import_id):
     # per-row fallback thrash under the 2h launchd deadline (continuation-append
     # codex sources every run). Mutable payload fields still refresh; identity
     # stays put. New seqs INSERT cleanly for true appends.
-    trimmed = trim_payload(row.payload, row.kind, row.text)
     db.execute(
         """
         INSERT INTO events (
             event_id, run_id, import_id, seq, ts, kind, vendor_kind, vendor_event_id,
-            role, text, payload_json, record_ref_id, parent_event_id, correlation_id, tool_call_id
+            role, text, record_ref_id, parent_event_id, correlation_id, tool_call_id
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, seq) DO UPDATE SET
             import_id = excluded.import_id,
             ts = COALESCE(excluded.ts, events.ts),
@@ -570,7 +498,7 @@ def _upsert_event(db, row, record_ref_id, import_id):
             vendor_event_id = COALESCE(excluded.vendor_event_id, events.vendor_event_id),
             role = COALESCE(excluded.role, events.role),
             text = COALESCE(excluded.text, events.text),
-            payload_json = excluded.payload_json,
+            payload_json = NULL,
             record_ref_id = COALESCE(excluded.record_ref_id, events.record_ref_id),
             parent_event_id = COALESCE(excluded.parent_event_id, events.parent_event_id),
             correlation_id = COALESCE(excluded.correlation_id, events.correlation_id),
@@ -580,8 +508,8 @@ def _upsert_event(db, row, record_ref_id, import_id):
             _db_text(row.event_id), _db_text(row.run_id), import_id, row.seq,
             _db_text(row.ts), _db_text(row.kind),
             _db_text(row.vendor_kind), _db_text(row.vendor_event_id),
-            _db_text(row.role), _db_text(row.text),
-            _db_text(json_dumps(trimmed)) if trimmed is not None else None,
+            _db_text(row.role),
+            _db_text(cap_event_text(row.kind, row.vendor_kind, row.role, row.text)),
             record_ref_id,
             _db_text(row.parent_event_id), _db_text(row.correlation_id),
             _db_text(row.tool_call_id),
@@ -1057,13 +985,12 @@ def _write_parsed(db, parsed, source_id: int, import_id: int, stats: IndexerStat
             if hi is not None and ev.seq <= hi:
                 continue  # already ingested for this run
             record_ref_id = ref_map.get(ev.record_key) if ev.record_key else None
-            trimmed = trim_payload(ev.payload, ev.kind, ev.text)
             event_rows.append((
                 _db_text(ev.event_id), _db_text(ev.run_id), import_id, ev.seq,
                 _db_text(ev.ts), _db_text(ev.kind),
                 _db_text(ev.vendor_kind), _db_text(ev.vendor_event_id),
-                _db_text(ev.role), _db_text(ev.text),
-                _db_text(json_dumps(trimmed)) if trimmed is not None else None,
+                _db_text(ev.role),
+                _db_text(cap_event_text(ev.kind, ev.vendor_kind, ev.role, ev.text)),
                 record_ref_id,
                 _db_text(ev.parent_event_id), _db_text(ev.correlation_id),
                 _db_text(ev.tool_call_id),
@@ -1099,9 +1026,9 @@ def _write_parsed(db, parsed, source_id: int, import_id: int, stats: IndexerStat
         events_sql = """
             INSERT INTO events (
                 event_id, run_id, import_id, seq, ts, kind, vendor_kind, vendor_event_id,
-                role, text, payload_json, record_ref_id, parent_event_id, correlation_id, tool_call_id
+                role, text, record_ref_id, parent_event_id, correlation_id, tool_call_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_id, seq) DO UPDATE SET
                 import_id = excluded.import_id,
                 ts = COALESCE(excluded.ts, events.ts),
@@ -1110,7 +1037,7 @@ def _write_parsed(db, parsed, source_id: int, import_id: int, stats: IndexerStat
                 vendor_event_id = COALESCE(excluded.vendor_event_id, events.vendor_event_id),
                 role = COALESCE(excluded.role, events.role),
                 text = COALESCE(excluded.text, events.text),
-                payload_json = excluded.payload_json,
+                payload_json = NULL,
                 record_ref_id = COALESCE(excluded.record_ref_id, events.record_ref_id),
                 parent_event_id = COALESCE(excluded.parent_event_id, events.parent_event_id),
                 correlation_id = COALESCE(excluded.correlation_id, events.correlation_id),

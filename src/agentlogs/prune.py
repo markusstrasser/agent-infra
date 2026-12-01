@@ -43,23 +43,13 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 
+from . import fts
+
 
 def _log(msg: str) -> None:
     print(f"[prune] {msg}", file=sys.stderr, flush=True)
 
 
-_FTS_TRIGGERS = ("events_ai", "events_ad", "events_au")
-
-# Individual statements — see docstring note 2 (no executescript()).
-_RECREATE_TRIGGERS = (
-    "CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN "
-    "INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text); END",
-    "CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN "
-    "INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.rowid, old.text); END",
-    "CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN "
-    "INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.rowid, old.text); "
-    "INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text); END",
-)
 
 _OLD_SESSIONS = (
     "SELECT session_pk FROM sessions "
@@ -377,8 +367,7 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
     db.execute("PRAGMA foreign_keys=OFF")  # only legal outside a transaction
     db.execute("BEGIN IMMEDIATE")
     try:
-        for trig in _FTS_TRIGGERS:
-            db.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        fts.drop_triggers(db)
         for table, where in _BY_RUN:
             counts[table] = db.execute(f"DELETE FROM {table} WHERE {where}", p).rowcount
             _log(f"deleted {counts[table]:,} {table} ({time.monotonic() - t0:.0f}s)")
@@ -392,9 +381,8 @@ def apply_prune(db: sqlite3.Connection, keep_days: int) -> PrunePlan:
         for stmt in _NULL_DANGLING_REFS:
             db.execute(stmt)
         _log("rebuilding FTS...")
-        db.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
-        for stmt in _RECREATE_TRIGGERS:
-            db.execute(stmt)
+        fts.rebuild(db)
+        fts.create_triggers(db)
         _log("foreign_key_check...")
         bad = _new_fk_violations(db)
         if bad:

@@ -182,23 +182,15 @@ def _make_parser() -> argparse.ArgumentParser:
 
     s_compact = sub.add_parser(
         "compact",
-        help="NULL write-only payloads (status_update + text-backed envelope kinds) and VACUUM (dry-run default)",
+        help="Apply the ingest storage policy to older rows: NULL payloads, cap "
+             "injected context and tool output, VACUUM (dry-run default)",
     )
     s_compact.add_argument("--yes", "--apply", dest="apply", action="store_true",
-                           help="Execute UPDATE + VACUUM")
+                           help="Execute the UPDATEs + VACUUM")
     s_compact.add_argument("--no-lock", action="store_true",
                            help="Skip the single-writer indexer lock (debug only)")
-
-    s_trim = sub.add_parser(
-        "trim",
-        help="Backfill the whole-context text cap over pre-cap rows (dry-run default)",
-    )
-    s_trim.add_argument("--yes", "--apply", dest="apply", action="store_true",
-                        help="Execute UPDATE + VACUUM")
-    s_trim.add_argument("--no-lock", action="store_true",
-                        help="Skip the single-writer indexer lock (debug only)")
-    s_trim.add_argument("--wait-seconds", type=float, default=30.0,
-                        help="Block up to this long for the indexer lock (default: 30)")
+    s_compact.add_argument("--wait-seconds", type=float, default=30.0,
+                           help="Block up to this long for the indexer lock (default: 30)")
 
     s_snapshot = sub.add_parser(
         "snapshot",
@@ -269,6 +261,7 @@ def _print_table(rows: list, columns: list[str] | None = None) -> None:
 
 
 def cmd_index(args) -> int:
+    from . import fts
     from . import index as ix
     from .gateway import IndexerLockBusy, write_gateway
 
@@ -285,8 +278,7 @@ def cmd_index(args) -> int:
         bulk = bool(getattr(args, "bulk", False))
         if bulk:
             # Drop FTS triggers — bulk-load mode rebuilds at the end.
-            for trig in ("events_ai", "events_ad", "events_au"):
-                db.execute(f"DROP TRIGGER IF EXISTS {trig}")
+            fts.drop_triggers(db)
             print("[bulk] dropped FTS triggers — will rebuild after indexing")
         prev_alarm = None  # set when the hard-deadline itimer is armed; disarmed in finally
         try:
@@ -375,23 +367,8 @@ def cmd_index(args) -> int:
                 # Rebuild FTS index from events table content, then recreate
                 # triggers so subsequent (non-bulk) indexing keeps FTS in sync.
                 print("[bulk] rebuilding events_fts...")
-                db.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
-                db.execute("""
-                    CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
-                        INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
-                    END
-                """)
-                db.execute("""
-                    CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
-                        INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.rowid, old.text);
-                    END
-                """)
-                db.execute("""
-                    CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
-                        INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.rowid, old.text);
-                        INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
-                    END
-                """)
+                fts.rebuild(db)
+                fts.create_triggers(db)
                 print("[bulk] FTS rebuilt + triggers restored")
 
     try:
@@ -428,6 +405,11 @@ def cmd_search(args) -> int:
                     if h.snippet:
                         print(f"  {h.snippet}")
         else:
+            from .fts import SEARCHABLE_KINDS
+            if args.kind and args.kind not in SEARCHABLE_KINDS:
+                print(f"kind {args.kind!r} is not in the search index; indexed kinds: "
+                      f"{', '.join(sorted(SEARCHABLE_KINDS))}", file=sys.stderr)
+                return 2
             hits = se.search_events(
                 db, args.query,
                 vendor=args.vendor, project=args.project,
@@ -795,8 +777,8 @@ def cmd_session_roles(args) -> int:
         return 3
 
 
-def cmd_trim(args) -> int:
-    from . import trim as tr
+def cmd_compact(args) -> int:
+    from . import compact as cp
     from .gateway import IndexerLockBusy, write_gateway
 
     try:
@@ -805,56 +787,26 @@ def cmd_trim(args) -> int:
             no_lock=args.no_lock,
             timeout_s=getattr(args, "wait_seconds", 30.0),
         ) as db:
-            plan = tr.plan_trim(db) if not args.apply else tr.apply_trim(db)
-            saved_mb = plan.bytes_saved / 1_048_576
-            tag = "dry-run" if not args.apply else "trimmed"
-            print(f"[{tag}] whole-context rows over cap: {plan.rows:,}")
-            print(f"  text: {plan.bytes_before / 1_048_576:,.0f} MB -> "
-                  f"{plan.bytes_after / 1_048_576:,.0f} MB (saves {saved_mb:,.0f} MB, "
-                  f"FTS index shrinks with it)")
+            plan = cp.apply_compact(db) if args.apply else cp.plan_compact(db)
+            tag = "compact" if args.apply else "dry-run"
+            print(f"[{tag}] payloads: {plan.payload_rows:,} rows, "
+                  f"{plan.payload_bytes / 2**20:,.0f} MB")
+            print(f"[{tag}] capped text: {plan.text_rows:,} rows, "
+                  f"saves {plan.text_bytes_saved / 2**20:,.0f} MB")
             if not args.apply:
-                print(f"  db size now: {plan.size_before_mb:,.0f} MB")
-                print("  re-run with --yes to execute")
-                print("  full text stays in the raw JSONL (source of truth). NOTE: a plain "
-                      "re-index RE-APPLIES the cap — to restore verbatim text you must raise "
-                      "HEAD_CHARS/TAIL_CHARS in textcap.py first, then re-index.")
+                print(f"  db size now: {plan.size_before_mb:,.0f} MB; re-run with --yes to execute")
+                print("  full text stays in the raw JSONL. A re-index re-applies the caps; "
+                      "to store more, raise the limits in textcap.py first.")
                 return 0
             reclaimed = plan.size_before_mb - (plan.size_after_mb or plan.size_before_mb)
             print(f"  db size: {plan.size_before_mb:,.0f} MB -> "
                   f"{plan.size_after_mb:,.0f} MB (reclaimed {reclaimed:,.0f} MB)")
             return 0
     except IndexerLockBusy:
-        # Skipped work is NOT done work (same contract as prune).
-        print("another indexer/trim is running; NOT trimmed (exit 3) — "
+        # Skipped work is not done work (same contract as prune).
+        print("another indexer/compact is running; NOT compacted (exit 3) - "
               "retry or raise --wait-seconds", file=sys.stderr)
         return 3
-
-
-def cmd_compact(args) -> int:
-    from . import compact as cp
-    from .gateway import IndexerLockBusy, write_gateway
-
-    try:
-        with write_gateway(_resolve_db_path(args), no_lock=args.no_lock) as db:
-            if not args.apply:
-                for plan in (cp.plan_compact_status_payloads(db),
-                             cp.plan_compact_text_backed_payloads(db),
-                             cp.plan_compact_inline_binary(db)):
-                    print(f"[dry-run] kind={plan.kind}  rows={plan.rows:,}  "
-                          f"payload≈{plan.payload_bytes / 1_048_576:.1f} MB  "
-                          f"db={plan.size_before_mb:,.0f} MB")
-                print("  re-run with --yes to NULL payloads + VACUUM")
-                return 0
-            plan = cp.apply_compact_status_payloads(db)
-            reclaimed = plan.size_before_mb - (plan.size_after_mb or plan.size_before_mb)
-            print(f"[compact] kind={plan.kind}  rows={plan.rows:,}  "
-                  f"payload≈{plan.payload_bytes / 1_048_576:.1f} MB cleared")
-            print(f"  db size: {plan.size_before_mb:,.0f} MB -> "
-                  f"{plan.size_after_mb:,.0f} MB (reclaimed {reclaimed:,.0f} MB)")
-            return 0
-    except IndexerLockBusy:
-        print("another indexer/compact is running; exiting cleanly", file=sys.stderr)
-        return 0
 
 
 def cmd_lifecycle_reindex(args) -> int:
@@ -947,7 +899,6 @@ _COMMANDS = {
     "session-roles": cmd_session_roles,
     "prune": cmd_prune,
     "compact": cmd_compact,
-    "trim": cmd_trim,
     "snapshot": cmd_snapshot,
     "maintain-stores": cmd_maintain_stores,
     "search": cmd_search,

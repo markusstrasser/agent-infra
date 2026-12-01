@@ -1,151 +1,126 @@
-"""Tests for agentlogs compact (write-only payload reclaim: status_update + text-backed)."""
+"""agentlogs compact: NULL payloads and cap stored text over older rows, in
+committed rowid ranges that a rerun resumes, then VACUUM if the disk allows."""
 from __future__ import annotations
 
-import json
-import sqlite3
+import sys
+from pathlib import Path
 
-from agentlogs.compact import (
-    apply_compact_status_payloads,
-    plan_compact_inline_binary,
-    plan_compact_status_payloads,
-    plan_compact_text_backed_payloads,
-)
-from agentlogs.index import TEXT_BACKED_PAYLOADLESS_KINDS, strip_inline_binary, trim_payload
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-# The two shapes that held 1.6GB of base64 in agentlogs.db (2026-12-01).
-_B64 = "iVBORw0KGgoAAAANSUhEUgAA" + "QUJD" * 2000
-_FILE_SHAPE = {"type": "image", "file": {"base64": _B64, "type": "image/png",
-                                         "dimensions": {"originalWidth": 800}}}
-_MEDIA_SHAPE = {"media": [[{"type": "image", "source": {"type": "base64",
-                                                         "media_type": "image/png", "data": _B64}}]]}
+import pytest
+
+import agentlogs
+from agentlogs import compact as cp
+from agentlogs import fts
+from agentlogs import prune as pr
+from agentlogs.textcap import TOOL_CAP_CHARS
+
+_LONG = "start " + "middle " * 2_000 + " finish"
+_B64 = "iVBORw0KGgo" + "QUJD" * 3_000
 
 
-def _db(tmp_path) -> sqlite3.Connection:
-    db = sqlite3.connect(tmp_path / "t.db")
-    db.executescript("""
-        CREATE TABLE events (
-            event_id INTEGER PRIMARY KEY,
-            kind TEXT,
-            text TEXT,
-            payload_json TEXT
-        );
-        INSERT INTO events VALUES (1, 'status_update', NULL, '{"spin": "x"}');
-        INSERT INTO events VALUES (2, 'tool_call', 'Bash(ls)', '{"args": 1}');
-        INSERT INTO events VALUES (3, 'status_update', NULL, NULL);
-        INSERT INTO events VALUES (4, 'tool_result', 'stdout here', '{"stdout": "stdout here"}');
-        INSERT INTO events VALUES (5, 'tool_result', '', '{"isImage": true}');
-        INSERT INTO events VALUES (6, 'reasoning', '[reasoning]', '{"encrypted_content": "gAAA"}');
-        INSERT INTO events VALUES (7, 'token_usage', NULL, '{"in": 5, "out": 9}');
-        INSERT INTO events VALUES (8, 'error', 'traceback...', '{"call_id": "c1"}');
-    """)
+@pytest.fixture(autouse=True)
+def _roomy_disk(monkeypatch):
+    monkeypatch.setattr(pr, "_free_bytes", lambda path: 1 << 50, raising=False)
+
+
+def _db(tmp_path, n: int = 40):
+    db = agentlogs.connect(tmp_path / "c.db")
+    db.execute("INSERT INTO sessions (session_pk, vendor, client, vendor_session_id) VALUES (1, 'claude', 'cc', 's')")
+    db.execute("INSERT INTO runs (run_id, session_pk, vendor, client) VALUES ('r1', 1, 'claude', 'cc')")
+    for i in range(n):
+        kind, text, payload = [
+            ("tool_result", _LONG, '{"file": {"base64": "%s"}}' % _B64),
+            ("user_message", "hello there", '{"x": 1}'),
+            ("token_usage", None, '{"usage": {"input_tokens": 5}}'),
+            ("tool_result", "short", None),
+        ][i % 4]
+        db.execute("INSERT INTO events (event_id, run_id, seq, kind, text, payload_json) "
+                   "VALUES (?, 'r1', ?, ?, ?, ?)", (f"e{i}", i, kind, text, payload))
     return db
 
 
-def test_compact_both_passes(tmp_path):
+def _state(db):
+    return db.execute("SELECT rowid, text, payload_json FROM events ORDER BY rowid").fetchall()
+
+
+def test_apply_nulls_payloads_caps_tool_output_and_keeps_search_in_sync(tmp_path):
     db = _db(tmp_path)
+    plan = cp.plan_compact(db, chunk_rows=7)
+    assert (plan.payload_rows, plan.text_rows) == (30, 10)
+    assert db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 30
 
-    status = plan_compact_status_payloads(db)
-    assert status.rows == 1
+    done = cp.apply_compact(db, chunk_rows=7, log=lambda _m: None)
 
-    text_backed = plan_compact_text_backed_payloads(db)
-    # rows 2 (tool_call), 4 (tool_result), 6 (reasoning), 8 (error) — NOT row 5
-    assert text_backed.rows == 4
-
-    out = apply_compact_status_payloads(db)
-    assert out.rows == 5  # aggregate of both passes
-
-    nulled = {r[0] for r in db.execute(
-        "SELECT event_id FROM events WHERE payload_json IS NULL").fetchall()}
-    assert nulled == {1, 2, 3, 4, 6, 8}
-
-
-def test_sole_copy_and_unlisted_kinds_survive(tmp_path):
-    """Empty-text tool_result keeps its payload (sole DB copy); token_usage is
-    not in the kind set and is untouched."""
-    db = _db(tmp_path)
-    apply_compact_status_payloads(db)
-
-    image_result = db.execute(
-        "SELECT payload_json FROM events WHERE event_id = 5").fetchone()[0]
-    assert image_result is not None, "text-empty tool_result payload is the sole DB copy"
-
-    usage = db.execute(
-        "SELECT payload_json FROM events WHERE event_id = 7").fetchone()[0]
-    assert usage is not None, "token_usage is outside the text-backed kind set"
+    assert (done.payload_rows, done.text_rows) == (plan.payload_rows, plan.text_rows)
+    assert (done.payload_bytes, done.text_bytes_saved) == (plan.payload_bytes, plan.text_bytes_saved)
+    assert db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
+    texts = [t for (t,) in db.execute("SELECT text FROM events WHERE kind = 'tool_result' AND seq % 4 = 0")]
+    assert all(len(t) <= TOOL_CAP_CHARS and t.startswith("start") and t.endswith("finish") for t in texts)
+    assert db.execute("SELECT text FROM events WHERE seq = 1").fetchone()[0] == "hello there"
+    fts.check(db)
+    assert db.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'finish'").fetchone()[0] == 10
+    assert cp.plan_compact(db).payload_rows == 0 and cp.plan_compact(db).text_rows == 0
 
 
-def test_apply_is_idempotent(tmp_path):
-    db = _db(tmp_path)
-    first = apply_compact_status_payloads(db)
-    second = apply_compact_status_payloads(db)
-    assert first.rows == 5
-    assert second.rows == 0
+def test_an_interrupted_run_keeps_finished_ranges_and_a_rerun_completes(tmp_path, monkeypatch):
+    reference = _db(tmp_path / "ref")
+    cp.apply_compact(reference, chunk_rows=7, log=lambda _m: None)
 
+    db = _db(tmp_path / "cut")
+    real = cp.cap_event_text
+    calls = {"n": 0}
 
-def test_ingest_predicate_matches_backfill():
-    """The crux invariant: trim_payload's text-backed drop (ingest) and the
-    compact WHERE clause (backfill) must name the same rows — both load
-    TEXT_BACKED_PAYLOADLESS_KINDS from index.py."""
-    for kind in TEXT_BACKED_PAYLOADLESS_KINDS:
-        # text present → ingest drops the payload entirely
-        assert trim_payload({"stdout": "x"}, kind, "some text") is None
-        # text empty/None → ingest keeps it (sole copy), matching the backfill guard
-        assert trim_payload({"isImage": True}, kind, "") is not None
-        assert trim_payload({"isImage": True}, kind, None) is not None
-    # unlisted kind with text → key-level trim only, payload survives
-    assert trim_payload({"in": 5}, "token_usage", "t") is not None
+    def dies_midway(*args):
+        calls["n"] += 1
+        if calls["n"] == 6:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(cp, "cap_event_text", dies_midway)
+    with pytest.raises(KeyboardInterrupt):
+        cp.apply_compact(db, chunk_rows=7, log=lambda _m: None)
+    partial = db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NULL AND kind = 'tool_result' AND seq % 4 = 0").fetchone()[0]
+    assert 0 < partial < 10, "earlier ranges committed, the interrupted one rolled back"
+    fts.check(db)
+
+    monkeypatch.setattr(cp, "cap_event_text", real)
+    cp.apply_compact(db, chunk_rows=7, log=lambda _m: None)
+    assert _state(db) == _state(reference)
+    fts.check(db)
 
 
 def test_compact_skips_vacuum_without_room(tmp_path, monkeypatch):
-    """2026-11-24: an ungated VACUUM filled the disk. NULLing still lands; the
-    VACUUM is skipped with a loud line and the freed pages stay free."""
-    from agentlogs import prune as pr
-
-    db = _db(tmp_path)
-    db.executemany(
-        "INSERT INTO events VALUES (?, 'status_update', NULL, ?)",
-        [(100 + i, '{"spin": "' + "x" * 10000 + '"}') for i in range(300)],
-    )
-    db.commit()
+    """2026-11-24: an ungated VACUUM filled the disk. The UPDATEs still land;
+    the VACUUM is skipped with a loud line and the freed pages stay free."""
+    db = _db(tmp_path, n=400)
     monkeypatch.setattr(pr, "_free_bytes", lambda path: 0, raising=False)
-
-    apply_compact_status_payloads(db)
-
-    assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0, "VACUUM ran on a full disk"
-    assert db.execute(
-        "SELECT COUNT(*) FROM events WHERE kind='status_update' AND payload_json IS NOT NULL"
-    ).fetchone()[0] == 0
+    done = cp.apply_compact(db, log=lambda _m: None)
+    assert done.vacuum_skipped and "VACUUM SKIPPED" in done.vacuum_skipped
+    assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
+    assert db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
 
 
-def test_strip_inline_binary_covers_both_claude_shapes():
-    for payload in (_FILE_SHAPE, _MEDIA_SHAPE):
-        out = json.dumps(strip_inline_binary(payload))
-        assert _B64 not in out
-        assert "base64 chars elided" in out
-    assert strip_inline_binary(_FILE_SHAPE)["file"]["type"] == "image/png"
-    # The ingest path applies it to text-empty tool_results, which keep a payload.
-    assert _B64 not in json.dumps(trim_payload(_FILE_SHAPE, "tool_result", ""))
+def test_compact_vacuums_when_there_is_room(tmp_path):
+    db = _db(tmp_path, n=400)
+    done = cp.apply_compact(db, log=lambda _m: None)
+    assert done.vacuum_skipped is None
+    assert done.size_after_mb < done.size_before_mb
+    assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
 
 
-def test_strip_inline_binary_leaves_text_alone():
-    prose = "error: build failed at combat.rs:42, see log. " * 200
-    assert strip_inline_binary({"stdout": prose}) == {"stdout": prose}
-    short = "QUJD" * 10
-    assert strip_inline_binary({"data": short}) == {"data": short}
+def test_cli_exits_3_when_the_lock_is_busy(tmp_path, monkeypatch):
+    from agentlogs import cli, gateway
 
+    class Busy:
+        def __init__(self, *a, **k):
+            pass
 
-def test_compact_backfills_inline_binary(tmp_path):
-    db = _db(tmp_path)
-    db.execute("INSERT INTO events VALUES (9, 'tool_result', '', ?)", (json.dumps(_MEDIA_SHAPE),))
-    db.execute("INSERT INTO events VALUES (10, 'user_message', 'hi', ?)", (json.dumps(_FILE_SHAPE),))
-    db.commit()
+        def __enter__(self):
+            raise gateway.IndexerLockBusy("held")
 
-    plan = plan_compact_inline_binary(db)
-    assert plan.rows == 2
-    assert plan.payload_bytes > 2 * len(_B64) - 1000
+        def __exit__(self, *exc):
+            return False
 
-    apply_compact_status_payloads(db)
-    for event_id in (9, 10):
-        payload = db.execute("SELECT payload_json FROM events WHERE event_id = ?", (event_id,)).fetchone()[0]
-        assert _B64 not in payload and "base64 chars elided" in payload
-    assert plan_compact_inline_binary(db).rows == 0
+    monkeypatch.setattr(gateway, "write_gateway", Busy)
+    assert cli.main(["--db", str(tmp_path / "x.db"), "compact", "--yes"]) == 3

@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 from ..authorship import is_injected_user_text
-from ..textcap import CAPPED_ROLES, CAPPED_VENDOR_KINDS, cap_text
 from .common import (
     DiscoveredSource,
     EventRow,
@@ -258,14 +257,8 @@ def _parse_response_item(
                     kind=kind_map.get(role, "assistant_message"),
                     vendor_kind=vendor_kind,
                     role=role,
-                    # llmx `-f` dispatches paste whole files into the prompt;
-                    # storing them verbatim cost 2.6GB (2026-07-14). Raw JSONL
-                    # stays source of truth. Assistant output is never capped.
-                    text=(
-                        cap_text(text)
-                        if role in CAPPED_ROLES or vendor_kind in CAPPED_VENDOR_KINDS
-                        else text
-                    ),
+                    # Stored text is capped in index.py (textcap.cap_event_text).
+                    text=text,
                     payload=payload,
                     record_key=raw_key,
                 )

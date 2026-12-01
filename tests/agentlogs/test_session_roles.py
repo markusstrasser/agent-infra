@@ -84,7 +84,7 @@ def test_migration_011_keeps_only_the_subagent_flags_that_were_right(tmp_path: P
     assert db.execute(
         "SELECT src_run_id FROM run_edges WHERE dst_run_id = 'claude:agent-child' AND edge_type = 'spawned_by'"
     ).fetchall() == [("claude:11111111-parent",)]
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert db.execute("PRAGMA user_version").fetchone()[0] == max(v for v, _ in _migration_files())
     columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
     assert "is_subagent" not in columns and "session_role" in columns
     assert db.execute("SELECT name FROM sqlite_master WHERE name = 'v_session_role'").fetchone() is None

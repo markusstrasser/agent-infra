@@ -1,4 +1,16 @@
-"""Single definition of the whole-context text cap.
+"""Single definition of the stored-text caps.
+
+Two policies, one function (cap_event_text) that ingest and the compact
+backfill both call:
+
+- injected context (below): head 4 KB + tail 3 KB;
+- tool output (kind tool_result, added 2026-12-01): head 1 KB + tail 1 KB.
+  It was 2.4 GB of the 3.3 GB of event text; errors and summaries sit at the
+  start or end of an output, and the raw JSONL keeps the middle. The operator
+  okayed the cap on 2026-12-01 ("tool output is generally not that
+  interesting").
+
+The rest of this note is about injected context.
 
 Codex/llmx dispatches paste entire files into the prompt (`llmx -f doc.md …`),
 and the codex adapter stored each prompt verbatim as event `text`. Measured
@@ -38,25 +50,54 @@ CAPPED_ROLES = frozenset({"developer"})
 CAPPED_KINDS = frozenset({"developer_message"})
 CAPPED_VENDOR_KINDS = frozenset({"meta_injected"})
 
-# Stable substring marking an already-capped row. Load-bearing: it is the
-# idempotency sentinel, so a re-run of the backfill cannot double-cap. Never
-# reword without a migration.
+# Stable substring in the elision marker. Idempotency comes from the length
+# guard in cap_text (a capped row is shorter than its threshold), so a tool
+# output that quotes this phrase is still capped.
 SENTINEL = "elided by agentlogs text cap"
 
 # Rows at or below this stay verbatim. Head+tail+marker, so capping never
-# *grows* a row.
+# *grows* a row, and a capped row (marker < 128 chars) is never a candidate
+# again.
 CAP_CHARS = HEAD_CHARS + TAIL_CHARS + 128
 
+TOOL_OUTPUT_KINDS = frozenset({"tool_result"})
+TOOL_HEAD_CHARS = 1024
+TOOL_TAIL_CHARS = 1024
+TOOL_CAP_CHARS = TOOL_HEAD_CHARS + TOOL_TAIL_CHARS + 128
 
-def cap_text(text: str | None) -> str | None:
-    """Cap a whole-context row to head + marker + tail. Idempotent."""
-    if not text or len(text) <= CAP_CHARS:
+
+def cap_text(text: str | None, head: int = HEAD_CHARS, tail: int = TAIL_CHARS) -> str | None:
+    """Cap a row to head + marker + tail. Idempotent."""
+    if not text or len(text) <= head + tail + 128:
         return text
-    if SENTINEL in text:
-        return text
-    elided = len(text) - HEAD_CHARS - TAIL_CHARS
+    elided = len(text) - head - tail
     return (
-        f"{text[:HEAD_CHARS]}"
+        f"{text[:head]}"
         f"\n\n[… {elided:,} chars {SENTINEL}; full text in raw JSONL …]\n\n"
-        f"{text[-TAIL_CHARS:]}"
+        f"{text[-tail:]}"
     )
+
+
+def cap_event_text(kind: str | None, vendor_kind: str | None, role: str | None,
+                   text: str | None) -> str | None:
+    """The text agentlogs stores for one event."""
+    if kind in TOOL_OUTPUT_KINDS:
+        return cap_text(text, TOOL_HEAD_CHARS, TOOL_TAIL_CHARS)
+    if kind in CAPPED_KINDS or vendor_kind in CAPPED_VENDOR_KINDS or role in CAPPED_ROLES:
+        return cap_text(text)
+    return text
+
+
+def _sql_set(values: frozenset[str]) -> str:
+    return ", ".join(f"'{v}'" for v in sorted(values))
+
+
+# Rows cap_event_text would shorten, for the backfill. LENGTH counts
+# characters, as len() does.
+BACKFILL_WHERE = (
+    f"(kind IN ({_sql_set(TOOL_OUTPUT_KINDS)}) AND LENGTH(text) > {TOOL_CAP_CHARS})"
+    f" OR ((kind IN ({_sql_set(CAPPED_KINDS)})"
+    f" OR vendor_kind IN ({_sql_set(CAPPED_VENDOR_KINDS)})"
+    f" OR role IN ({_sql_set(CAPPED_ROLES)}))"
+    f" AND kind NOT IN ({_sql_set(TOOL_OUTPUT_KINDS)}) AND LENGTH(text) > {CAP_CHARS})"
+)

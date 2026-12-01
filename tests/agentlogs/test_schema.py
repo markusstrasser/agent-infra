@@ -7,12 +7,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import agentlogs
+from agentlogs import fts
 from agentlogs import index as ix
+from agentlogs.migrations import _migration_files
+
+HEAD = max(version for version, _ in _migration_files())
 
 
 def test_fresh_db_reaches_head_version(tmp_path: Path) -> None:
     db = agentlogs.connect(tmp_path / "new.db")
-    assert agentlogs.current_version(db) == 12
+    assert agentlogs.current_version(db) == HEAD == 13
     db.close()
 
 
@@ -115,7 +119,7 @@ def test_migrations_idempotent_on_reopen(tmp_path: Path) -> None:
     db1 = agentlogs.connect(path)
     db1.close()
     db2 = agentlogs.connect(path)
-    assert agentlogs.current_version(db2) == 12
+    assert agentlogs.current_version(db2) == HEAD
     db2.close()
 
 
@@ -163,9 +167,9 @@ def test_ingest_minimal_real_data(tmp_path: Path) -> None:
     assert stats.sources_imported >= 1
     assert stats.events_written > 0
 
-    # FTS5 populated
-    any_hit = db.execute("SELECT COUNT(*) FROM events_fts").fetchone()[0]
-    assert any_hit == stats.events_written
+    # FTS5 populated and equal to its content view
+    assert db.execute("SELECT COUNT(*) FROM events_fts").fetchone()[0] > 0
+    fts.check(db)
 
     # indexer_runs has a success row
     ir = db.execute(

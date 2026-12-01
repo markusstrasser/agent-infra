@@ -1,32 +1,44 @@
-"""One-shot reclaim of write-only payload bloat in agentlogs.db.
+"""Apply the ingest-time storage policy to rows indexed before it.
 
-Three passes, mirroring the ingest-side drops in index.trim_payload:
-- status_update payloads (never read; dropped at ingest since 2026-06-14)
-- text-backed payloads (tool_result/error/reasoning/tool_call envelopes whose
-  content lives in events.text; dropped at ingest since 2026-07-14) — the kind
-  set is LOADED from index.py, never re-stated, so ingest and backfill cannot
-  disagree about what gets dropped. Rows with empty text keep their payload
-  (sole DB copy).
-- inline base64 inside kept payloads (image/PDF bytes), replaced by the same
-  index.strip_inline_binary that ingest applies (since 2026-12-01).
-Reversible only via re-index from JSONL.
+Two passes over events, then one VACUUM:
+- payload_json -> NULL. Ingest stopped writing it on 2026-12-01: no query
+  reads it (consumer audits 2026-07-14 and 2026-12-01), it held 1.8 GB of a
+  10 GB store (1.6 GB of it base64 images), and the raw JSONL keeps it.
+- text -> textcap.cap_event_text, the function ingest calls, so a backfilled
+  row and a freshly indexed one are identical.
+
+The passes walk rowid ranges and commit each range, so an interrupted run
+keeps what it finished and a rerun skips it: both predicates select only rows
+still to change. The search-index triggers fire only on text or kind
+changes of indexed kinds (fts.py), so the payload pass and the tool-output
+caps never touch the index. Reversible only by re-indexing from the raw JSONL.
 """
 from __future__ import annotations
 
-import json
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass
 
-from .index import INLINE_BINARY_MIN_CHARS, TEXT_BACKED_PAYLOADLESS_KINDS, strip_inline_binary
+from . import fts
+from .textcap import BACKFILL_WHERE, cap_event_text
+
+CHUNK_ROWS = 20_000
+
+
+def _log(msg: str) -> None:
+    print(f"[compact] {msg}", file=sys.stderr, flush=True)
 
 
 @dataclass
 class CompactPlan:
-    kind: str
-    rows: int
-    payload_bytes: int
-    size_before_mb: float
+    payload_rows: int = 0
+    payload_bytes: int = 0
+    text_rows: int = 0
+    text_bytes_saved: int = 0
+    size_before_mb: float = 0.0
     size_after_mb: float | None = None
+    vacuum_skipped: str | None = None
 
 
 def _db_size_mb(db: sqlite3.Connection) -> float:
@@ -36,109 +48,86 @@ def _db_size_mb(db: sqlite3.Connection) -> float:
     return page_count * page_size / 1_048_576
 
 
-def plan_compact_status_payloads(db: sqlite3.Connection) -> CompactPlan:
-    row = db.execute(
-        """
-        SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
-        FROM events
-        WHERE kind = 'status_update' AND payload_json IS NOT NULL AND payload_json != ''
-        """
-    ).fetchone()
-    return CompactPlan(
-        kind="status_update",
-        rows=int(row[0]),
-        payload_bytes=int(row[1]),
-        size_before_mb=_db_size_mb(db),
-    )
+_PAYLOADS = (
+    "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM events "
+    "WHERE rowid >= ? AND rowid < ? AND payload_json IS NOT NULL"
+)
+_TEXTS = (
+    "SELECT rowid, kind, vendor_kind, role, text FROM events "
+    f"WHERE rowid >= ? AND rowid < ? AND ({BACKFILL_WHERE})"
+)
 
 
-_KIND_LIST = ", ".join(f"'{k}'" for k in sorted(TEXT_BACKED_PAYLOADLESS_KINDS))
-
-# Same predicate as index.trim_payload's text-backed drop: kind in the set AND
-# text non-empty. Rows with empty text keep their payload (sole DB copy).
-_TEXT_BACKED_WHERE = f"""
-    kind IN ({_KIND_LIST})
-    AND payload_json IS NOT NULL AND payload_json != ''
-    AND text IS NOT NULL AND text != ''
-"""
+def _ranges(db: sqlite3.Connection, chunk_rows: int):
+    lo, hi = db.execute("SELECT MIN(rowid), MAX(rowid) FROM events").fetchone()
+    if lo is None:
+        return
+    for start in range(lo, hi + 1, chunk_rows):
+        yield start, start + chunk_rows
 
 
-def plan_compact_text_backed_payloads(db: sqlite3.Connection) -> CompactPlan:
-    row = db.execute(
-        f"""
-        SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
-        FROM events WHERE {_TEXT_BACKED_WHERE}
-        """
-    ).fetchone()
-    return CompactPlan(
-        kind="text_backed",
-        rows=int(row[0]),
-        payload_bytes=int(row[1]),
-        size_before_mb=_db_size_mb(db),
-    )
-
-
-def _inline_binary_rewrites(db: sqlite3.Connection) -> list[tuple[str, int, int]]:
-    """(new payload_json, rowid, bytes saved) for each payload that still holds
-    inline base64. A short payload cannot hold a long base64 string, so the
-    length prefilter is exact, not a heuristic."""
-    out: list[tuple[str, int, int]] = []
-    for rowid, raw in db.execute(
-        "SELECT rowid, payload_json FROM events "
-        "WHERE payload_json IS NOT NULL AND LENGTH(payload_json) >= ?",
-        (INLINE_BINARY_MIN_CHARS,),
-    ):
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            continue
-        stripped = strip_inline_binary(payload)
-        if stripped != payload:
-            new = json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))
-            out.append((new, rowid, len(raw) - len(new)))
+def _text_rewrites(db: sqlite3.Connection, lo: int, hi: int) -> list[tuple[str, int, int]]:
+    """(new text, rowid, bytes saved) for each row in [lo, hi) to cap."""
+    out = []
+    for rowid, kind, vendor_kind, role, text in db.execute(_TEXTS, (lo, hi)):
+        capped = cap_event_text(kind, vendor_kind, role, text)
+        if capped != text:
+            out.append((capped, rowid, len(text.encode()) - len(capped.encode())))
     return out
 
 
-def plan_compact_inline_binary(db: sqlite3.Connection) -> CompactPlan:
-    rewrites = _inline_binary_rewrites(db)
-    return CompactPlan(
-        kind="inline_binary",
-        rows=len(rewrites),
-        payload_bytes=sum(saved for _, _, saved in rewrites),
-        size_before_mb=_db_size_mb(db),
-    )
+def plan_compact(db: sqlite3.Connection, chunk_rows: int = CHUNK_ROWS) -> CompactPlan:
+    """Cost both passes without writing (reads every candidate row)."""
+    plan = CompactPlan(size_before_mb=_db_size_mb(db))
+    for lo, hi in _ranges(db, chunk_rows):
+        n, size = db.execute(_PAYLOADS, (lo, hi)).fetchone()
+        plan.payload_rows += n
+        plan.payload_bytes += size
+        rewrites = _text_rewrites(db, lo, hi)
+        plan.text_rows += len(rewrites)
+        plan.text_bytes_saved += sum(saved for _, _, saved in rewrites)
+    return plan
 
 
-def apply_compact_status_payloads(db: sqlite3.Connection) -> CompactPlan:
-    """All three write-only passes + one VACUUM. Name kept for the CLI's sake;
-    the returned plan aggregates the rows/bytes of every pass."""
-    status = plan_compact_status_payloads(db)
-    text_backed = plan_compact_text_backed_payloads(db)
-    rewrites = _inline_binary_rewrites(db)
-    plan = CompactPlan(
-        kind="status_update+text_backed+inline_binary",
-        rows=status.rows + text_backed.rows + len(rewrites),
-        payload_bytes=status.payload_bytes + text_backed.payload_bytes
-        + sum(saved for _, _, saved in rewrites),
-        size_before_mb=status.size_before_mb,
-    )
-    if plan.rows:
-        db.executemany(
-            "UPDATE events SET payload_json = ? WHERE rowid = ?",
-            [(new, rowid) for new, rowid, _ in rewrites],
-        )
-        db.execute(
-            """
-            UPDATE events
-            SET payload_json = NULL
-            WHERE kind = 'status_update' AND payload_json IS NOT NULL AND payload_json != ''
-            """
-        )
-        db.execute(f"UPDATE events SET payload_json = NULL WHERE {_TEXT_BACKED_WHERE}")
-        db.commit()
-        from agentlogs.prune import truncate_wal, vacuum_if_room
-        vacuum_if_room(db)
-        db.commit()
-        truncate_wal(db)
+def apply_compact(db: sqlite3.Connection, chunk_rows: int = CHUNK_ROWS, log=_log) -> CompactPlan:
+    plan = CompactPlan(size_before_mb=_db_size_mb(db))
+    t0 = time.monotonic()
+    ranges = list(_ranges(db, chunk_rows))
+    for i, (lo, hi) in enumerate(ranges, 1):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            n, size = db.execute(_PAYLOADS, (lo, hi)).fetchone()
+            if n:
+                db.execute(
+                    "UPDATE events SET payload_json = NULL "
+                    "WHERE rowid >= ? AND rowid < ? AND payload_json IS NOT NULL",
+                    (lo, hi),
+                )
+            rewrites = _text_rewrites(db, lo, hi)
+            if rewrites:
+                db.executemany(
+                    "UPDATE events SET text = ? WHERE rowid = ?",
+                    [(text, rowid) for text, rowid, _ in rewrites],
+                )
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        plan.payload_rows += n
+        plan.payload_bytes += size
+        plan.text_rows += len(rewrites)
+        plan.text_bytes_saved += sum(saved for _, _, saved in rewrites)
+        if i % 10 == 0 or i == len(ranges):
+            log(f"{i}/{len(ranges)} ranges: {plan.payload_rows:,} payloads "
+                f"({plan.payload_bytes / 2**20:,.0f} MB), {plan.text_rows:,} texts capped "
+                f"({plan.text_bytes_saved / 2**20:,.0f} MB) ({time.monotonic() - t0:.0f}s)")
+
+    from .prune import truncate_wal, vacuum_if_room
+    if plan.text_rows:
+        log("merging search-index segments...")
+        fts.optimize(db)
+    if plan.payload_rows or plan.text_rows:
+        plan.vacuum_skipped = vacuum_if_room(db, log=log)
+    truncate_wal(db)
     plan.size_after_mb = _db_size_mb(db)
     return plan
