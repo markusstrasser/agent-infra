@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -14,33 +14,18 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def run_cases(cases_path: Path) -> dict:
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts" / "skill-routing.py"),
-            "--cases",
-            str(cases_path),
-            "--json",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=25,
-    )
-    if proc.returncode not in (0, 1):
-        raise RuntimeError(proc.stderr[-2000:] or proc.stdout[-2000:])
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"invalid JSON from skill-routing.py: {exc}\n{proc.stdout[-2000:]}") from exc
+sys.path.insert(0, str(ROOT / "scripts"))
+from common.routing_eval import evaluate_cases
 
 
-def evaluate_split(name: str, cases_path: Path) -> dict:
-    payload = run_cases(cases_path)
-    cases = payload.get("cases", [])
+def evaluate_split(name: str, cases_path: Path | None) -> dict:
+    fixtures = json.loads(cases_path.read_text()) if cases_path else json.load(sys.stdin)
+    spec = importlib.util.spec_from_file_location("skill_routing", ROOT / "scripts/skill-routing.py")
+    router = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(router)
+    cases = evaluate_cases(fixtures, router._rank_with_scores)
     if not cases:
-        return {"split": name, "cases": [], "passed": [], "failed": [], "accuracy": 0.0}
+        raise ValueError(f"empty {name} case set")
     passed = [case for case in cases if case.get("passed")]
     failed = [case for case in cases if not case.get("passed")]
     return {
@@ -70,46 +55,28 @@ def print_result(result: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--holdout", action="store_true")
-    parser.add_argument("--canonical", action="store_true")
-    parser.add_argument("--locked", action="store_true", help="Run canonical, stress, and holdout as one aggregate score")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--holdout", action="store_true", help="Read private cases from stdin")
+    group.add_argument("--stress", action="store_true")
+    group.add_argument("--regression", action="store_true", help="Run previously published cases")
     args = parser.parse_args()
 
-    if args.locked:
-        split_paths = [
-            ("canonical", ROOT / "schemas" / "skill-routing-cases.json"),
-            ("stress", HERE / "stress_cases.json"),
-            ("holdout", HERE / "holdout_cases.json"),
-        ]
-        results = [evaluate_split(name, path) for name, path in split_paths]
-        total_cases = sum(len(result["cases"]) for result in results)
-        total_passed = sum(len(result["passed"]) for result in results)
-        accuracy = total_passed / total_cases if total_cases else 0.0
-        print(f"accuracy: {accuracy:.6f}")
-        print("split: locked")
-        print(f"num_cases: {total_cases}")
-        for result in results:
-            print(f"{result['split']}_accuracy: {result['accuracy']:.6f}")
-            print(f"{result['split']}_cases: {len(result['cases'])}")
-            if result["failed"]:
-                print(f"{result['split']}_failed_cases:")
-                for case in result["failed"]:
-                    print(
-                        "- {id}: visible={visible} planned={planned}".format(
-                            id=case.get("id"),
-                            visible=case.get("visible_top"),
-                            planned=case.get("planned_top"),
-                        )
-                    )
-        return 0
-
-    if args.canonical:
-        result = evaluate_split("canonical", ROOT / "schemas" / "skill-routing-cases.json")
-    elif args.holdout:
-        result = evaluate_split("holdout", HERE / "holdout_cases.json")
+    if args.holdout:
+        result = evaluate_split("holdout", None)
+        print(f"accuracy: {result['accuracy']:.6f}")
+    elif args.regression:
+        print_result(evaluate_split("regression", HERE / "regression_cases.json"))
+    elif args.stress:
+        print_result(evaluate_split("stress", HERE / "stress_cases.json"))
     else:
-        result = evaluate_split("stress", HERE / "stress_cases.json")
-    print_result(result)
+        canonical = evaluate_split("canonical", ROOT / "schemas/skill-routing-cases.json")
+        stress = evaluate_split("stress", HERE / "stress_cases.json")
+        count = len(canonical["cases"]) + len(stress["cases"])
+        passed = len(canonical["passed"]) + len(stress["passed"])
+        print(f"accuracy: {passed / count:.6f}")
+        print(f"num_cases: {count}")
+        for split in (canonical, stress):
+            print_result(split)
     return 0
 
 

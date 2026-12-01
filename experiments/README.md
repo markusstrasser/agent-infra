@@ -4,14 +4,22 @@ Small, bounded eval surfaces live here. These are not broad product areas; each
 experiment should expose a mutable file, a deterministic evaluator, and a
 holdout gate before it is handed to `scripts/autoresearch.py`.
 
+Each `holdout_path` names a fresh labelled JSON array in a dedicated directory
+outside the checkout. The runner snapshots the file, feeds it to the private
+evaluator on stdin, and retains only the decision in the ledger. Use a fresh
+run tag when changing fixtures. The default `holdout_tolerance_ratio` of 1
+blocks any regression against the incumbent. An unavailable score leaves the
+patch archived as pending. Agentic subprocesses use macOS sandbox-exec or
+Linux bubblewrap to hide the private directory.
+
 ## RSI-ready surfaces
 
 | Experiment | Mutable surface | Eval | Current purpose |
 |------------|-----------------|------|-----------------|
-| `skill-routing/` | `scripts/skill-routing.py` | `python3 eval.py --locked` | Route prompts to the right skills/modules across canonical, stress, and holdout cases. |
-| `claim-bench-rsi/` | `claim_bench/src/claim_bench/{scorer,process_metrics}.py` | `uv run python3 eval.py --locked` | Improve deterministic claim-verification parsing and source-extraction logic. |
-| `hook-tuning/` | `policy.py` | `python3 eval.py --locked` | Seed gold set for hook policy decisions: keep, narrow, promote, demote. Needs more labels before serious optimization. |
-| `context-packing/` | `packer.py` | `python3 eval.py --locked` | Seed context-selection policy under a small budget. Needs replay-derived labels before serious optimization. |
+| `skill-routing/` | `scripts/skill-routing.py` | `python3 eval.py` | Route prompts to the right skills/modules across canonical and stress cases. |
+| `claim-bench-rsi/` | `claim_bench/src/claim_bench/{scorer,process_metrics}.py` | `uv run python3 eval.py` | Improve deterministic claim-verification parsing and source-extraction logic. |
+| `hook-tuning/` | `policy.py` | `python3 eval.py` | Seed gold set for hook policy decisions: keep, narrow, promote, demote. Needs more labels before serious optimization. |
+| `context-packing/` | `packer.py` | `python3 eval.py` | Seed context-selection policy under a small budget. Needs replay-derived labels before serious optimization. |
 | `proposal-ranker/` | `ranker.py` | `python3 eval.py` | Pairwise ranking of proposed work items. |
 | `toy-scorer/` | `scorer.py` | `python3 eval.py` | Minimal autoresearch smoke surface. |
 

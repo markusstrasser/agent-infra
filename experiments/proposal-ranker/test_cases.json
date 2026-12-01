@@ -419,7 +419,7 @@
       }
     }
   ],
-  "holdout": [
+  "regression": [
     {
       "name": "data loss risk > performance issue",
       "higher": {

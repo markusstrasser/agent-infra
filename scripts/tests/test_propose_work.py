@@ -27,7 +27,7 @@ def _proposal_ranker_cases() -> list[dict]:
     root = Path(__file__).resolve().parents[2]
     fixture = root / "experiments" / "proposal-ranker" / "test_cases.json"
     data = json.loads(fixture.read_text())
-    return data["dev"] + data["holdout"] + [
+    return data["dev"] + data["regression"] + [
         {
             "name": "security fail outranks routine warning",
             "higher": {"category": "security", "title": "FAIL: token leaked to public repo", "metadata": {}},

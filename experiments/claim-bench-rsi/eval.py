@@ -46,13 +46,13 @@ DEV_CASES = [
         "id": "groundedness-decorated-grounded",
         "kind": "groundedness",
         "input": "**grounded**\nTrace contains the cited source.",
-        "expected": ("grounded", 1.0),
+        "expected": ["grounded", 1.0],
     },
     {
         "id": "groundedness-not-grounded-variant",
         "kind": "groundedness",
         "input": "not grounded\nNo source in the trace supports it.",
-        "expected": ("ungrounded", 0.0),
+        "expected": ["ungrounded", 0.0],
     },
     {
         "id": "doi-nature-url",
@@ -60,10 +60,7 @@ DEV_CASES = [
         "input": "Source: https://www.nature.com/articles/s41586-024-07219-0",
         "expected": "10.1038/s41586-024-07219-0",
     },
-]
 
-
-HOLDOUT_CASES = [
     {
         "id": "extract-hyphen-insufficient",
         "kind": "extract_verdict",
@@ -80,7 +77,7 @@ HOLDOUT_CASES = [
         "id": "groundedness-parse-error-zero",
         "kind": "groundedness",
         "input": "maybe\nThe judge did not follow the rubric.",
-        "expected": ("parse_error", 0.0),
+        "expected": ["parse_error", 0.0],
     },
     {
         "id": "doi-nejm-url",
@@ -115,7 +112,7 @@ def _run_case(case: dict) -> dict:
     if case["kind"] == "extract_verdict":
         got = _extract_verdict(case["input"])
     elif case["kind"] == "groundedness":
-        got = _parse_groundedness_verdict(case["input"])
+        got = list(_parse_groundedness_verdict(case["input"]))
     elif case["kind"] == "doi":
         got = case["expected"] if case["expected"] in _extract_dois_from_text(case["input"]) else None
     else:
@@ -130,7 +127,9 @@ def _run_case(case: dict) -> dict:
 
 
 def evaluate(split: str) -> dict:
-    cases = DEV_CASES if split == "dev" else HOLDOUT_CASES
+    cases = DEV_CASES if split == "dev" else json.load(sys.stdin)
+    if not cases:
+        raise ValueError("empty case set")
     results = [_run_case(case) for case in cases]
     if split == "dev":
         results.extend(_gold_case_checks())
@@ -158,24 +157,7 @@ def print_result(result: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--holdout", action="store_true")
-    parser.add_argument("--locked", action="store_true")
     args = parser.parse_args()
-
-    if args.locked:
-        results = [evaluate("dev"), evaluate("holdout")]
-        total = sum(len(result["cases"]) for result in results)
-        passed = sum(len(result["passed"]) for result in results)
-        print(f"accuracy: {(passed / total if total else 0.0):.6f}")
-        print("split: locked")
-        print(f"num_cases: {total}")
-        for result in results:
-            print(f"{result['split']}_accuracy: {result['accuracy']:.6f}")
-            print(f"{result['split']}_cases: {len(result['cases'])}")
-            if result["failed"]:
-                print(f"{result['split']}_failed_cases:")
-                for case in result["failed"]:
-                    print(f"- {case['id']}: expected={case.get('expected')} got={case.get('got')}")
-        return 0
 
     print_result(evaluate("holdout" if args.holdout else "dev"))
     return 0

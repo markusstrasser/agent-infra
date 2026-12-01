@@ -67,3 +67,6 @@ All else equal, simpler is better. Removing code for equal accuracy is a win.
 - **Read results.tsv before each experiment** to avoid repeating failed approaches.
 - **Redirect eval output**: `python3 eval.py 2>&1` to capture errors.
 - If you're stuck after 5+ consecutive discards, try something radically different.
+
+The runner compares proposed keeps with the incumbent on freshly labelled
+private cases at `holdout_path` before accepting them.

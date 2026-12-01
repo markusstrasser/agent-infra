@@ -40,12 +40,18 @@ def evaluate(split: str) -> dict:
     import packer
 
     importlib.reload(packer)
-    data = json.loads((HERE / "cases.json").read_text(encoding="utf-8"))
-    cases = data[split]
+    if split == "holdout":
+        cases = json.load(sys.stdin)
+    else:
+        data = json.loads((HERE / "cases.json").read_text(encoding="utf-8"))
+        cases = data["dev"] + data["regression"]
+    if not cases:
+        raise ValueError("empty case set")
     results = []
     for case in cases:
         try:
-            packed = packer.pack(case, budget=int(case.get("budget", 5)))
+            request = {k: v for k, v in case.items() if k not in {"include", "forbid"}}
+            packed = packer.pack(request, budget=int(case.get("budget", 5)))
         except Exception as exc:  # pragma: no cover - defensive for mutators
             packed = [f"ERROR:{exc}"]
         results.append(score_case(case, packed))
@@ -79,21 +85,7 @@ def print_result(result: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--holdout", action="store_true")
-    parser.add_argument("--locked", action="store_true")
     args = parser.parse_args()
-    if args.locked:
-        results = [evaluate("dev"), evaluate("holdout")]
-        total = sum(len(result["cases"]) for result in results)
-        passed = sum(len(result["passed"]) for result in results)
-        print(f"accuracy: {(passed / total if total else 0.0):.6f}")
-        print("split: locked")
-        print(f"num_cases: {total}")
-        for result in results:
-            print(f"{result['split']}_accuracy: {result['accuracy']:.6f}")
-            print(f"{result['split']}_cases: {len(result['cases'])}")
-            print(f"{result['split']}_mean_recall: {result['mean_recall']:.6f}")
-            print(f"{result['split']}_mean_precision: {result['mean_precision']:.6f}")
-        return 0
     print_result(evaluate("holdout" if args.holdout else "dev"))
     return 0
 

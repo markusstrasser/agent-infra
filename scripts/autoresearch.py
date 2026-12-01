@@ -16,6 +16,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -61,8 +62,11 @@ def load_config(path: str) -> dict:
     cfg.setdefault("time_budget_seconds", 300)
     cfg.setdefault("readonly_context", [])
     cfg.setdefault("program_md", None)
-    cfg.setdefault("holdout_eval_command", None)
-    cfg.setdefault("holdout_every_k_keeps", 5)
+    if "holdout_every_k_keeps" in cfg:
+        raise ValueError("replace scheduled holdouts with a private holdout_path")
+    cfg.setdefault("holdout_tolerance_ratio", 1.0)
+    if not math.isfinite(cfg["holdout_tolerance_ratio"]) or cfg["holdout_tolerance_ratio"] < 1:
+        raise ValueError("holdout_tolerance_ratio must be finite and >= 1")
     cfg.setdefault("stress_eval_command", None)
     cfg.setdefault("stress_every_k_keeps", 5)
     cfg.setdefault("model", "sonnet")
@@ -357,12 +361,12 @@ class ExperimentLog:
     def has_patch_hash(self, patch_hash: str) -> bool:
         """Check if a patch hash already exists in the log (duplicate detection)."""
         entries = self.load_recent(9999)
-        return any(e.get("patch_hash") == patch_hash for e in entries)
+        return any(e.get("status") != "pending" and e.get("patch_hash") == patch_hash for e in entries)
 
     def has_patch_signature(self, signature: str) -> bool:
         """Check if a normalized patch signature already exists in the log."""
         entries = self.load_recent(9999)
-        return any(e.get("patch_signature") == signature for e in entries)
+        return any(e.get("status") != "pending" and e.get("patch_signature") == signature for e in entries)
 
     def total_cost(self) -> float:
         entries = self.load_recent(9999)
@@ -373,13 +377,70 @@ class ExperimentLog:
 # Evaluation
 # ---------------------------------------------------------------------------
 
+def isolated_command(command: list[str], config: dict, *, grading: bool = False) -> list[str]:
+    """Conceal the private fixture directory from the mutator and its children."""
+    if not config.get("holdout_path"):
+        return command
+    directory = Path(config["holdout_path"]).expanduser().resolve().parent
+    if sys.platform == "darwin":
+        profile = '(version 1)(allow default)(deny file-read* file-write* (subpath (param "PRIVATE")))'
+        if grading:
+            # Candidate code runs during scoring. Only the pipes back to the
+            # parent may carry private case data out of the grader.
+            profile += '(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null"))'
+        return ["/usr/bin/sandbox-exec", "-D", f"PRIVATE={directory}", "-p", profile, *command]
+    if sys.platform.startswith("linux"):
+        mount = "--ro-bind" if grading else "--bind"
+        args = ["bwrap", mount, "/", "/", "--unshare-pid", "--proc", "/proc"]
+        if grading:
+            args += ["--unshare-net", "--dev", "/dev"]
+        if directory.is_dir():
+            args += ["--tmpfs", str(directory)]
+        return [*args, "--", *command]
+    raise RuntimeError("private holdouts require macOS sandbox-exec or Linux bubblewrap")
+
+
+def read_private_cases(config: dict, repo_root: Path) -> str | None:
+    configured = config.get("holdout_path")
+    if not configured:
+        return None
+    path = Path(configured).expanduser()
+    if not path.is_absolute() or path.resolve().is_relative_to(repo_root.resolve()):
+        raise ValueError("holdout_path must be absolute and outside the checkout")
+    try:
+        return path.read_text()
+    except (OSError, UnicodeError):
+        return None
+
+
+def private_score(config: dict, cwd: Path, cases: str | None) -> float | None:
+    if not cases or not config.get("holdout_eval_command"):
+        return None
+    score, _ = run_eval(cwd, config["holdout_eval_command"], config["metric_name"],
+                        timeout=config["time_budget_seconds"] * 2, stdin=cases, config=config)
+    return score
+
+
+def holdout_decision(config: dict, incumbent: float | None, candidate: float | None) -> str:
+    if incumbent is None or candidate is None:
+        return "pending"
+    ratio = config.get("holdout_tolerance_ratio", 1.0)
+    # Relative degradation allowance also works for zero and negative scores.
+    if config["metric_direction"] == "higher":
+        worse = candidate < incumbent - abs(incumbent) * (1 - 1 / ratio)
+    else:
+        worse = candidate > incumbent + abs(incumbent) * (ratio - 1)
+    return "holdout_discard" if worse else "keep"
+
+
 def run_eval(worktree: Path, eval_command: str, metric_name: str,
-             timeout: int = 600) -> tuple[float | None, str]:
+             timeout: int = 600, *, stdin: str | None = None,
+             config: dict | None = None) -> tuple[float | None, str]:
     """Run eval command, extract metric. Returns (metric_value, raw_output)."""
     try:
         result = subprocess.run(
-            eval_command,
-            shell=True,
+            isolated_command(["/bin/sh", "-c", eval_command], config or {}, grading=stdin is not None),
+            input=stdin,
             cwd=worktree,
             capture_output=True,
             text=True,
@@ -393,12 +454,15 @@ def run_eval(worktree: Path, eval_command: str, metric_name: str,
         # Parse metric: look for "metric_name: value" or "metric_name=value"
         pattern = rf"^{re.escape(metric_name)}[:\s=]+([0-9.eE+-]+)"
         for line in output.split("\n"):
-            m = re.match(pattern, line.strip())
+            m = re.fullmatch(pattern, line.strip())
             if m:
-                return float(m.group(1)), output
+                value = float(m.group(1))
+                return (value if math.isfinite(value) else None), output
 
         return None, f"METRIC NOT FOUND in output:\n{output[-2000:]}"
 
+    except (ValueError, OSError):
+        return None, "invalid metric or evaluator unavailable"
     except subprocess.TimeoutExpired:
         return None, f"TIMEOUT after {timeout}s"
 
@@ -469,11 +533,17 @@ def build_prompt(
     """Construct the prompt for the LLM mutator."""
     parts = []
 
+    private = config.get("holdout_path")
+    private_dir = Path(private).expanduser().resolve().parent if private else None
+
+    def prompt_file(path: Path) -> bool:
+        return path.is_file() and not (private_dir and path.resolve().is_relative_to(private_dir))
+
     # Program instructions
     program_md = config.get("program_md")
     if program_md:
         program_path = worktree / program_md
-        if program_path.exists():
+        if prompt_file(program_path):
             parts.append(f"# Instructions\n\n{program_path.read_text()}")
 
     # Current state
@@ -491,7 +561,7 @@ def build_prompt(
     parts.append("\n# Editable Files (you may ONLY modify these)")
     for f in config["editable_files"]:
         fpath = worktree / f
-        if fpath.exists():
+        if prompt_file(fpath):
             parts.append(f"\n## {f}\n```\n{fpath.read_text()}\n```")
 
     # Read-only context files
@@ -499,7 +569,7 @@ def build_prompt(
         parts.append("\n# Read-Only Context (do NOT modify)")
         for f in config["readonly_context"]:
             fpath = worktree / f
-            if fpath.exists():
+            if prompt_file(fpath):
                 content = fpath.read_text()
                 if len(content) > 10000:
                     content = content[:10000] + "\n... (truncated)"
@@ -507,7 +577,7 @@ def build_prompt(
 
     # LEARNINGS.md
     learnings_path = worktree / "LEARNINGS.md"
-    if learnings_path.exists():
+    if prompt_file(learnings_path):
         parts.append(f"\n# What Has Been Tried (avoid repeating)\n\n{learnings_path.read_text()}")
 
     # Recent results
@@ -612,7 +682,7 @@ def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str,
 
     try:
         result = subprocess.run(
-            cmd,
+            isolated_command(cmd, config),
             cwd=worktree,
             capture_output=True,
             text=True,
@@ -700,7 +770,7 @@ def _run_mutator_codex(config: dict, worktree: Path, prompt: str) -> tuple[str, 
 
     try:
         result = subprocess.run(
-            cmd,
+            isolated_command(cmd, config),
             cwd=worktree,
             capture_output=True,
             text=True,
@@ -742,7 +812,7 @@ def _run_mutator_llmx(config: dict, worktree: Path, prompt: str) -> tuple[str, f
 
     try:
         result = subprocess.run(
-            cmd, cwd=worktree, capture_output=True, text=True,
+            isolated_command(cmd, config), cwd=worktree, capture_output=True, text=True,
             timeout=timeout, env=env,
         )
 
@@ -952,7 +1022,11 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
 
     experiment_id = log.count()
     consecutive_discards = 0
-    keeps_since_holdout = 0
+    checked_out_config = experiment_cwd / config_path.name
+    if checked_out_config.is_file() and "holdout_every_k_keeps" in json.loads(checked_out_config.read_text()):
+        raise ValueError("legacy holdout worktree: use a fresh run tag")
+    private_cases = read_private_cases(config, repo_root)
+    incumbent = private_score(config, experiment_cwd, private_cases)
     keeps_since_stress = 0
 
     # Seed implementations: evaluate known baselines before mutation begins
@@ -976,14 +1050,21 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
             commit_hash = git_commit(worktree, f"seed #{i}: {seed_src.name}")
             metric_value, eval_output = run_eval(
                 experiment_cwd, config["eval_command"], config["metric_name"],
-                timeout=config["time_budget_seconds"] + 60,
+                timeout=config["time_budget_seconds"] + 60, config=config,
             )
+            seed_score = private_score(config, experiment_cwd, private_cases)
+            seed_status = holdout_decision(config, incumbent, seed_score)
+            if metric_value is None:
+                seed_status = "crash"
+            if seed_status == "keep":
+                incumbent = seed_score
+                seed_status = "seed"
             log.log_experiment({
                 "experiment_id": experiment_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "commit": commit_hash if metric_value is not None else None,
+                "commit": commit_hash if seed_status == "seed" else None,
                 "metric_value": metric_value,
-                "status": "seed" if metric_value is not None else "crash",
+                "status": seed_status,
                 "description": f"seed: {seed_src.name}",
                 "cost_usd": 0.0,
                 "elapsed_seconds": 0.0,
@@ -993,10 +1074,10 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
                 "node_type": "seed",
                 "parent_experiment_ids": [],
             })
-            if metric_value is not None:
+            if seed_status == "seed":
                 print(f"[autoresearch] Seed {seed_src.name}: {config['metric_name']}={metric_value:.6f}")
             else:
-                print(f"[autoresearch] Seed {seed_src.name}: CRASH")
+                print(f"[autoresearch] Seed {seed_src.name}: {seed_status}")
                 git_reset_hard(worktree)
             experiment_id += 1
 
@@ -1132,7 +1213,7 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
             print(f"[autoresearch] Running eval: {config['eval_command']}")
             metric_value, eval_output = run_eval(
                 experiment_cwd, config["eval_command"], config["metric_name"],
-                timeout=config["time_budget_seconds"] + 60,  # budget + startup margin
+                timeout=config["time_budget_seconds"] + 60, config=config,  # budget + startup margin
             )
 
             elapsed = time.time() - t0
@@ -1154,8 +1235,12 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
                     improved = metric_value > best
 
                 if improved:
-                    status = "keep"
-                    keeps_since_holdout += 1
+                    candidate = private_score(config, experiment_cwd, private_cases)
+                    status = holdout_decision(config, incumbent, candidate)
+                else:
+                    status = "discard"
+
+                if status == "keep":
                     keeps_since_stress += 1
                     consecutive_discards = 0
                     # Amend commit with reproducibility receipt
@@ -1172,9 +1257,8 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
                     print(f"[autoresearch] ✓ KEEP: {config['metric_name']}={metric_value:.6f} "
                           f"(prev best: {best})")
                 else:
-                    status = "discard"
                     consecutive_discards += 1
-                    print(f"[autoresearch] ✗ DISCARD: {config['metric_name']}={metric_value:.6f} "
+                    print(f"[autoresearch] ✗ {status.upper()}: {config['metric_name']}={metric_value:.6f} "
                           f"(best: {best})")
                     git_reset_hard(worktree)
 
@@ -1196,47 +1280,13 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
                 "parent_experiment_ids": parent_ids,
             }
 
-            # 11. Holdout eval (enforced — mismatch triggers retroactive discard)
-            if (status == "keep"
-                and config.get("holdout_eval_command")
-                and keeps_since_holdout >= config.get("holdout_every_k_keeps", 5)):
-                print("[autoresearch] Running holdout evaluation...")
-                holdout_val, holdout_out = run_eval(
-                    experiment_cwd, config["holdout_eval_command"], config["metric_name"],
-                    timeout=config["time_budget_seconds"] * 2,
-                )
-                keeps_since_holdout = 0
-                entry["holdout_metric_value"] = holdout_val
-                entry["holdout_output_tail"] = holdout_out[-500:] if holdout_out else None
-                if holdout_val is not None:
-                    print(f"[autoresearch] Holdout {config['metric_name']}={holdout_val:.6f}")
-                    # Check for holdout mismatch — retroactive discard if divergence too large
-                    if generalization_worse(metric_value, holdout_val, config["metric_direction"]):
-                        reason = (
-                            f"Holdout mismatch: main={metric_value:.6f}, "
-                            f"holdout={holdout_val:.6f} (direction={config['metric_direction']})"
-                        )
-                        print(f"[autoresearch] HOLDOUT DISCARD: {reason}")
-                        write_generalization_discard(
-                            log, experiment_id, "holdout", metric_value, holdout_val,
-                            config["metric_direction"], description,
-                        )
-                        git_reset_hard(worktree)
-                        status = "holdout_discard"
-                        entry["status"] = status
-                        entry["commit"] = None
-                        keeps_since_stress = 0
-                        consecutive_discards += 1
-                else:
-                    entry["holdout_status"] = "crash"
-
             # 12. Stress eval (optional distribution-shift probe, also enforced)
             if (status == "keep"
                 and config.get("stress_eval_command")
                 and keeps_since_stress >= config.get("stress_every_k_keeps", 5)):
                 print("[autoresearch] Running stress evaluation...")
                 stress_val, stress_out = run_eval(
-                    experiment_cwd, config["stress_eval_command"], config["metric_name"],
+                    experiment_cwd, config["stress_eval_command"], config["metric_name"], config=config,
                     timeout=config["time_budget_seconds"] * 2,
                 )
                 keeps_since_stress = 0
@@ -1262,6 +1312,8 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
                 else:
                     entry["stress_status"] = "crash"
 
+            if status == "keep":
+                incumbent = candidate
             log.log_experiment(entry)
 
             # 9. Update LEARNINGS.md periodically

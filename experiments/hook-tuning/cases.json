@@ -21,7 +21,7 @@
       "expected": "keep"
     }
   ],
-  "holdout": [
+  "regression": [
     {
       "id": "missed-high-stakes-pretool",
       "features": {"hook": "destructive-git", "action": "warn", "phase": "PreToolUse", "fires_7d": 2, "correction_rate": 0.0, "override_rate": 0.0, "missed_incident": true, "high_stakes": true},

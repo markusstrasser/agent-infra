@@ -51,13 +51,14 @@ def main():
                         help="Evaluate on holdout set instead of dev")
     args = parser.parse_args()
 
-    # Load test cases
-    test_path = Path(__file__).parent / "test_cases.json"
-    with open(test_path) as f:
-        data = json.load(f)
-
     split = "holdout" if args.holdout else "dev"
-    test_cases = data[split]
+    if args.holdout:
+        test_cases = json.load(sys.stdin)
+    else:
+        data = json.loads((Path(__file__).parent / "test_cases.json").read_text())
+        test_cases = data["dev"] + data["regression"]
+    if not test_cases:
+        raise ValueError("empty case set")
 
     # Import scorer
     sys.path.insert(0, str(Path(__file__).parent))

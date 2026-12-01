@@ -60,7 +60,7 @@ The recursive-improvement harness for deterministic claim-bench code lives in
 Run it with:
 
 ```bash
-uv run python3 experiments/claim-bench-rsi/eval.py --locked
+uv run python3 experiments/claim-bench-rsi/eval.py
 ```
 
 This eval uses the 30 authored/imported cases plus parser and source-extraction

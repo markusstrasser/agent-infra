@@ -33,7 +33,7 @@
       "forbid": ["intel-rules"]
     }
   ],
-  "holdout": [
+  "regression": [
     {
       "id": "rsi-eval-work",
       "project": "agent-infra",

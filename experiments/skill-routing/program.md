@@ -5,18 +5,13 @@ You are optimizing the deterministic skill-routing scorer in
 
 ## Goal
 
-Maximize `accuracy` on the stress and holdout case files. A case passes when
-the expected visible skill is ranked first, and when any expected planned
-module/lens/reference is ranked first.
+Maximize top-ranked routing accuracy on the canonical and stress cases.
+Run `python3 eval.py` for the development score. The published cases in
+`regression_cases.json` are available through `python3 eval.py --regression`.
 
-The primary eval is the locked aggregate suite:
-
-- canonical cross-project cases in `../../schemas/skill-routing-cases.json`
-- stress cases in `stress_cases.json`
-- holdout cases in `holdout_cases.json`
-
-Any kept patch must also pass holdout and stress checks. Do not optimize one
-split at the expense of another.
+The runner checks each proposed keep against the incumbent using the private
+JSON case array at `holdout_path`. Claims about future requests require freshly
+labelled private cases. Previously published labels are development evidence.
 
 ## Editable Surface
 

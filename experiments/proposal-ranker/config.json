@@ -8,7 +8,7 @@
   "readonly_context": ["eval.py", "test_cases.json"],
   "program_md": "program.md",
   "holdout_eval_command": "python3 eval.py --holdout",
-  "holdout_every_k_keeps": 3,
+  "holdout_path": "~/.local/share/autoresearch/private/proposal-ranker.json",
   "model": "sonnet",
   "max_budget_usd": 2.0,
   "max_turns": 8

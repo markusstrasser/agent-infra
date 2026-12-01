@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -18,15 +19,13 @@ EXPERIMENTS = [
 
 
 def _run_eval(path: Path) -> str:
-    command = ["python3", "eval.py", "--locked"]
-    if path.name == "claim-bench-rsi":
-        command = ["uv", "run", "python3", "eval.py", "--locked"]
+    config = json.loads((path / "config.json").read_text())
     result = subprocess.run(
-        command,
+        shlex.split(config["eval_command"]),
         cwd=path,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=config["time_budget_seconds"] + 60,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
@@ -39,10 +38,10 @@ def _headline_accuracy(output: str) -> float:
     raise AssertionError(f"missing headline accuracy in output:\n{output}")
 
 
-def test_rsi_eval_surfaces_are_locked_and_runnable():
+def test_rsi_eval_surfaces_are_dev_and_runnable():
     for path in EXPERIMENTS:
         out = _run_eval(path)
-        assert "split: locked" in out
+        assert "split: dev" in out
         threshold = 0.90 if path.name == "claim-bench-rsi" else 1.0
         assert _headline_accuracy(out) >= threshold
 
@@ -51,11 +50,10 @@ def test_rsi_configs_have_holdout_gates():
     for path in EXPERIMENTS:
         cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
         if path.name == "claim-bench-rsi":
-            assert cfg["eval_command"] == "uv run python3 eval.py --locked"
-            assert cfg["holdout_eval_command"] == "uv run python3 eval.py --holdout"
+            assert cfg["eval_command"] == "uv run python3 eval.py"
         else:
-            assert cfg["eval_command"] == "python3 eval.py --locked"
-            assert cfg["holdout_eval_command"] == "python3 eval.py --holdout"
-        assert cfg["holdout_every_k_keeps"] == 1
+            assert cfg["eval_command"] == "python3 eval.py"
+        assert cfg["holdout_eval_command"] == "python3 eval.py --holdout"
+        assert Path(cfg["holdout_path"]).expanduser().is_absolute()
         assert cfg["editable_files"]
         assert "cases.json" in cfg.get("readonly_context", []) or path.name == "claim-bench-rsi"

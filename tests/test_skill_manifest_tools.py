@@ -276,15 +276,15 @@ def test_routing_explains_reference_name_token_match():
     assert "reference_name_token" in reasons
 
 
-def test_skill_routing_autoresearch_config_uses_locked_suite():
+def test_skill_routing_autoresearch_config_uses_dev_and_private_suites():
     cfg_path = Path(__file__).resolve().parents[1] / "experiments" / "skill-routing" / "config.json"
     cfg = json.loads(cfg_path.read_text())
 
     assert cfg["editable_files"] == ["../../scripts/skill-routing.py"]
-    assert cfg["eval_command"] == "python3 eval.py --locked"
+    assert cfg["eval_command"] == "python3 eval.py"
     assert cfg["holdout_eval_command"] == "python3 eval.py --holdout"
-    assert cfg["holdout_every_k_keeps"] == 1
-    assert cfg["stress_eval_command"] == "python3 eval.py"
+    assert Path(cfg["holdout_path"]).expanduser().is_absolute()
+    assert cfg["stress_eval_command"] == "python3 eval.py --stress"
     assert cfg["stress_every_k_keeps"] == 1
 
 

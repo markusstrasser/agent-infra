@@ -145,9 +145,10 @@ smoke:
     uv run python3 scripts/orient.py --drift 2>&1 | tail -2 || true
     echo "=== MCP server contracts (in-process, \$0, no LLM) ==="
     gate "mcp contracts" uv run python3 scripts/mcp_contract_smoke.py
-    echo "=== Skill routing locked evals ==="
+    echo "=== Skill routing development and regression evals ==="
     gate "skill-routing cases" uv run python3 scripts/skill-routing.py --cases schemas/skill-routing-cases.json
-    gate "skill-routing locked eval" uv run python3 experiments/skill-routing/eval.py --locked
+    gate "skill-routing regression eval" uv run python3 experiments/skill-routing/eval.py --regression
+    gate "skill-routing development eval" uv run python3 experiments/skill-routing/eval.py
     echo "=== Codex parity (.codex/ + .agents/skills mirror Claude assets) ==="
     gate "codex parity" bash -o pipefail -c 'uv run --no-project python3 scripts/codex_parity_sync.py --check 2>&1 | tail -6'
     echo "=== Skills vendor sync (~/.agents/skills mirror) ==="
@@ -476,7 +477,8 @@ skill-routing-eval *args:
     #!/usr/bin/env bash
     set -euo pipefail
     uv run python3 scripts/skill-routing.py --cases schemas/skill-routing-cases.json {{args}}
-    uv run python3 experiments/skill-routing/eval.py --locked
+    uv run python3 experiments/skill-routing/eval.py
+    uv run python3 experiments/skill-routing/eval.py --regression
 
 # Probe filesystem/loader assumptions such as exact SKILL.md casing
 [group('health')]

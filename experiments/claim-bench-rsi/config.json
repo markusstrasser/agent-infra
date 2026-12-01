@@ -1,6 +1,6 @@
 {
   "type": "autoresearch",
-  "eval_command": "uv run python3 eval.py --locked",
+  "eval_command": "uv run python3 eval.py",
   "metric_name": "accuracy",
   "metric_direction": "higher",
   "time_budget_seconds": 45,
@@ -16,8 +16,8 @@
     "../../claim_bench/tests/test_phase2.py"
   ],
   "program_md": "program.md",
-  "holdout_eval_command": "uv run python3 eval.py --holdout",
-  "holdout_every_k_keeps": 1,
+  "holdout_eval_command": "python3 eval.py --holdout",
+  "holdout_path": "~/.local/share/autoresearch/private/claim-bench-rsi.json",
   "model": "sonnet",
   "max_budget_usd": 1.0,
   "max_turns": 6,

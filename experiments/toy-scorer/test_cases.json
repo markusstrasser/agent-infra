@@ -91,7 +91,7 @@
       ]
     }
   ],
-  "holdout": [
+  "regression": [
     {
       "query": "operating system memory management",
       "documents": [
