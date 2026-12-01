@@ -28,7 +28,7 @@ from .common import (
 )
 
 PARSER_NAME = "claude"
-PARSER_VERSION = "2026-09-22.1"
+PARSER_VERSION = "2026-12-01.1"
 CLIENT = "claude-code"
 
 
@@ -404,7 +404,10 @@ def _parse_user_record(
             tool_name = existing.tool_name if existing else "unknown"
             result = result_payload or item
             text = text_from_content(item.get("content")) or text_from_content(result)
-            status = "error" if "error" in text.lower() else "success"
+            # Claude marks failed tool results with is_error. The old substring
+            # test ("error" anywhere in the text) flagged 146 of 153 sampled
+            # successes (2026-12-01): file reads and diffs that mention "error".
+            status = "error" if item.get("is_error") else "success"
             tool_calls[tool_call_id] = merge_tool_call(
                 existing,
                 ToolCallRow(
