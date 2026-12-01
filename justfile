@@ -736,9 +736,10 @@ plans-json:
 
 # Archive agentlogs.db to the external SSD (verify + compress), THEN prune the live
 # DB to the retention window. Keep-everything-via-archive (operator decision
-# 2026-07-05): every session lives in the archive series forever — archive cadence
-# (weekly launchd com.agent-infra.agentlogs-archive) < prune retention (30d), so
-# consecutive snapshots overlap and nothing is ever lost. Live retention is a pure
+# 2026-07-05): every session lives in the archive series forever. The job runs on
+# demand (operator call 2026-12-01; it was a weekly + on-mount launchd job), and
+# prune runs only here, after a verified snapshot, so a late run lets the live DB
+# grow (~0.5GB/day) but never loses history. Live retention is a pure
 # performance knob (30d, operator call 2026-07-05 — measured 2026-07-14: ~500MB/day
 # → ~15GB steady state at 30d; ingest-side size levers filed in improvement-log);
 # history >30d lives on 2TBPNY: `sqlite3 -cmd "ATTACH '<snapshot>' AS old"` for
@@ -825,19 +826,6 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
 [group('sessions')]
 agentlogs-maintain *args:
     uv run agentlogs maintain-stores {{args}}
-
-# launchd entry: weekly AND on every volume mount. The Sunday 03:30 run alone failed
-# for weeks (2TBPNY unmounted at that hour) and the live DB grew to 57d of a 30d
-# window. Mount-triggered runs catch up; a success under 6 days old makes this a no-op.
-[group('sessions')]
-agentlogs-archive-due:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    stamp="$HOME/.claude/logs/agentlogs-archive.ok"
-    if [ -n "$(find "$stamp" -mtime -6 2>/dev/null)" ]; then echo "skip: last success $(stat -f %Sm "$stamp")"; exit 0; fi
-    test -d /Volumes/2TBPNY || { echo "[$(date '+%F %T')] skip: 2TBPNY not mounted; retry on next mount" >&2; exit 1; }
-    echo "[$(date '+%F %T')] due: running agentlogs-archive"
-    just -f "{{justfile()}}" agentlogs-archive
 
 # Compress the raw-log archive on its own (backfill, or after a manual archive run).
 # Copy-compress-verify-swap per file, so an interrupted run leaves every original intact.

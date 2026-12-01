@@ -17,7 +17,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# The transcript-prune horizon: the weekly agentlogs-archive job runs
+# The transcript-prune horizon: the on-demand `just agentlogs-archive` runs
 # `archive_raw_logs.py --apply` at this default, moving raw transcripts older than it
 # off ~/.claude/projects. A digest past it has lost its /rsi close verify path.
 from archive_raw_logs import DEFAULT_KEEP_DAYS as TRANSCRIPT_HORIZON_DAYS  # noqa: E402

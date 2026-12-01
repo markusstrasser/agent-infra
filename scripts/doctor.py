@@ -732,35 +732,23 @@ def check_janitor_receipts() -> list[Check]:
 
 
 def check_agentlogs_archive_recency(
-    root: Path = Path("/Volumes/2TBPNY/agentlogs-archive"),
+    stamp: Path = CLAUDE_DIR / "logs" / "agentlogs-archive.ok",
 ) -> list[Check]:
-    """The weekly keep-everything archive (agentlogs-*.db.zst on 2TBPNY) went stale.
+    """How long since the last complete on-demand `just agentlogs-archive` run.
 
-    Retention safety depends on archive cadence (weekly) < prune retention (30d);
-    a quietly-failing weekly job erodes that invariant until pruned history is
-    unrecoverable. Warn at >14d (two missed weeks), fail at >24d (approaching the
-    30d prune window). Skips cleanly when the volume isn't mounted."""
+    The recipe touches the stamp only after snapshot, prune, raw-file archive and
+    vendor-store maintenance all succeed. Prune runs only inside that recipe, after
+    a verified snapshot, so a late run cannot lose history; it lets the live DB
+    (~0.5GB/day) and the raw-file corpus grow. Warn past 14 days. Reads the local
+    stamp, so it works with 2TBPNY unplugged."""
     c = Check("agentlogs-archive-recency", "global")
-    if not root.is_dir():
-        return [c.warn("2TBPNY not mounted — archive recency unverifiable (plug in the SSD)")]
-    # Only the weekly run's dated names: one-off copies (agentlogs-vacuumed-…,
-    # agentlogs-legacy-…) sort after digits and read as the newest snapshot.
-    snaps = sorted(root.glob("agentlogs-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].db.zst"))
-    if not snaps:
-        return [c.fail(f"no agentlogs-*.db.zst snapshots in {root}")]
-    age_days = (time.time() - snaps[-1].stat().st_mtime) / 86400
-    msg = f"newest snapshot {snaps[-1].name} is {age_days:.1f}d old (weekly cadence, 30d prune window)"
-    if age_days > 24:
-        return [
-            c.fail(msg + " — run `just agentlogs-archive` NOW, before prune outruns the archive")
-        ]
+    hint = "run `just agentlogs-archive` with 2TBPNY plugged in (~1h)"
+    if not stamp.exists():
+        return [c.warn(f"no completed archive run recorded ({stamp}) — {hint}")]
+    age_days = (time.time() - stamp.stat().st_mtime) / 86400
+    msg = f"last complete archive run {age_days:.1f}d ago (on demand)"
     if age_days > 14:
-        return [
-            c.warn(
-                msg
-                + " — check com.agent-infra.agentlogs-archive (spawn health, volume mounted at Sun 03:30)"
-            )
-        ]
+        return [c.warn(f"{msg} — {hint}")]
     return [c.ok(msg)]
 
 
