@@ -236,10 +236,208 @@ def test_only_if_contains_prefilter() -> None:
     assert res_hit == {"decision": "deny", "reason": "blocked"}, res_hit
 
 
+def test_posttool_write_logs_hashes_and_repo_hook_with_cwd_and_live_pid() -> None:
+    import hashlib
+    import uuid
+
+    touch_hashes = SKILLS_HOOKS / "posttool-session-touched-log.sh"
+    if not touch_hashes.exists():
+        return
+    sid = f"agy-test-{uuid.uuid4().hex[:12]}"
+    hash_log = Path(f"/tmp/session-touched-{sid}.hashes.txt")
+    touch_log = Path(f"/tmp/session-touched-{sid}.txt")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            target = repo / "docs" / "note.md"
+            target.parent.mkdir(parents=True)
+            content = "hello from agy\n"
+            target.write_text(content, encoding="utf-8")
+
+            marker = repo / "hook-observed.json"
+            repo_hook = repo / ".claude" / "hooks" / "posttool-session-touch-log.sh"
+            repo_hook.parent.mkdir(parents=True)
+            repo_hook.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "data = json.load(sys.stdin)\n"
+                f"open({str(marker)!r}, 'w').write(json.dumps({{\n"
+                "  'cwd': os.getcwd(),\n"
+                "  'claude_pid': os.environ.get('CLAUDE_PID', ''),\n"
+                "  'claude_session_id': os.environ.get('CLAUDE_SESSION_ID', ''),\n"
+                "  'tool_name': data.get('tool_name', ''),\n"
+                "  'file_path': (data.get('tool_input') or {}).get('file_path', ''),\n"
+                "  'tool_use_id': data.get('tool_use_id', ''),\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            repo_hook.chmod(0o755)
+
+            # Invoke shim from /tmp (simulating ~/.gemini/config) while payload cwd is repo.
+            other_cwd = Path(tmp) / "other"
+            other_cwd.mkdir()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SHIM),
+                    "--event",
+                    "PostToolUse",
+                    "--run",
+                    str(touch_hashes),
+                    "--run-repo",
+                    ".claude/hooks/posttool-session-touch-log.sh",
+                    "--run-repo",
+                    "../escape.sh",
+                ],
+                input=json.dumps(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "conversationId": sid,
+                        "cwd": str(repo),
+                        "toolCall": {
+                            "id": "call:weird/id.1",
+                            "name": "write_file",
+                            "args": {"Path": str(target), "Content": content},
+                        },
+                    }
+                ),
+                cwd=str(other_cwd),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env={**os.environ, "CLAUDE_PID": str(os.getpid())},
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert json.loads(proc.stdout) == {}
+
+            # 1) Global skills hook wrote repo-relative path + exact SHA-256 hash.
+            expected_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            assert hash_log.is_file(), "expected /tmp/session-touched-<sid>.hashes.txt"
+            assert f"docs/note.md\t{expected_digest}" in hash_log.read_text(encoding="utf-8")
+
+            # 2) Repo hook ran in repo cwd with live CLAUDE_PID, translated Write/file_path,
+            #    and normalized tool_use_id matching [A-Za-z0-9_-]{1,128}.
+            obs = json.loads(marker.read_text(encoding="utf-8"))
+            assert Path(obs["cwd"]).resolve() == repo.resolve(), obs
+            assert obs["claude_pid"] == str(os.getpid()), obs
+            assert obs["claude_session_id"] == sid, obs
+            assert obs["tool_name"] == "Write", obs
+            assert obs["file_path"] == str(target), obs
+            assert obs["tool_use_id"].startswith("agy_"), obs
+
+            # 3) Negative control: failed edit_file (non-empty error) must NOT run touch hooks.
+            marker.unlink()
+            hash_log.unlink()
+            res_err = _invoke(
+                [
+                    "--event",
+                    "PostToolUse",
+                    "--run",
+                    str(touch_hashes),
+                    "--run-repo",
+                    ".claude/hooks/posttool-session-touch-log.sh",
+                ],
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": sid,
+                    "cwd": str(repo),
+                    "error": "Target not found",
+                    "toolCall": {
+                        "id": "t-err",
+                        "name": "edit_file",
+                        "args": {"Path": str(target), "Target": "x", "Replacement": "y"},
+                    },
+                },
+            )
+            assert res_err == {}
+            assert not marker.exists(), "failed edit_file must not trigger repo touch hook"
+            assert not hash_log.exists(), "failed edit_file must not write content hash log"
+    finally:
+        hash_log.unlink(missing_ok=True)
+        touch_log.unlink(missing_ok=True)
+
+
+def test_posttool_run_command_still_runs_on_nonzero_error() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        marker = repo / "ran.txt"
+        repo_hook = repo / ".claude" / "hooks" / "posttool-bash-credit.sh"
+        repo_hook.parent.mkdir(parents=True)
+        repo_hook.write_text(
+            f"#!/bin/sh\necho ran > {str(marker)!r}\n",
+            encoding="utf-8",
+        )
+        repo_hook.chmod(0o755)
+        res = _invoke(
+            [
+                "--event",
+                "PostToolUse",
+                "--run-repo",
+                ".claude/hooks/posttool-bash-credit.sh",
+            ],
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-cmd-err",
+                "cwd": str(repo),
+                "error": "exit status 1",
+                "toolCall": {
+                    "id": "toolu_cmd_1",
+                    "name": "run_command",
+                    "args": {"CommandLine": "false"},
+                },
+            },
+        )
+        assert res == {}
+        assert marker.is_file(), "run_command PostToolUse must still run on exit error"
+
+
+def test_resolve_agent_pid_skips_ephemeral_shell_wrapper() -> None:
+    import shlex
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_file = Path(tmp) / "pid.txt"
+        cmd = f"printf '%s' \"$CLAUDE_PID\" > {shlex.quote(str(out_file))}"
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
+        # Trailing `; rc=$?; exit $rc` disables sh tail-call exec so an ephemeral /bin/sh
+        # sits between the test runner (or live agy ancestor) and agy_hook_shim.py.
+        shell_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(SHIM))} "
+            f"--event PostToolUse --run {shlex.quote(cmd)}; rc=$?; exit $rc"
+        )
+        proc = subprocess.run(
+            ["/bin/sh", "-c", shell_cmd],
+            input=json.dumps(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "conv-pid-test",
+                    "cwd": tmp,
+                    "toolCall": {"id": "t-pid", "name": "write_file", "args": {"Path": f"{tmp}/a"}},
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        recorded = int(out_file.read_text(encoding="utf-8").strip())
+        # Must be a live process (not the exited /bin/sh or exited shim).
+        os.kill(recorded, 0)
+
+
 if __name__ == "__main__":
     test_pretool_bash_dispatch_blocks_and_rewrites()
     test_pretool_secret_read_guard()
     test_preinvocation_injects_and_dedupes_across_tool_loop()
     test_stop_mass_deletion_and_continuation_guard()
     test_only_if_contains_prefilter()
+    test_posttool_write_logs_hashes_and_repo_hook_with_cwd_and_live_pid()
+    test_posttool_run_command_still_runs_on_nonzero_error()
+    test_resolve_agent_pid_skips_ephemeral_shell_wrapper()
     print("agy_hook_shim tests: PASS")

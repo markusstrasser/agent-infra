@@ -11,6 +11,11 @@ Event translations (`agy` <-> Claude):
                      edit_file->Edit, invoke_subagent->Agent);
                     exit-2 / decision=block -> `{"decision":"deny","reason":...}`;
                     updatedInput -> `{"decision":"allow","overwrite":...}`.
+  - PostToolUse   : runs post-tool hooks in the payload workspace `cwd` with live
+                    `CLAUDE_PID`; skips failed `write_file`/`edit_file` calls
+                    (`error` non-empty); supports `--run-repo <relpath>` to invoke
+                    executable repo-local `.claude/hooks/*` across checkouts and
+                    linked worktrees without duplicating `.agents/hooks.json`.
   - PreInvocation : `lastUserInput` -> `UserPromptSubmit` (`prompt`/`user_message`),
                     deduped by `(conversationId, sha256(lastUserInput))` so prompt
                     hooks fire ONCE per new user message, not on every tool-loop
@@ -38,10 +43,16 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_SAFE_TOOL_USE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_AGENT_PROCESS_NAMES = frozenset({"agy", "antigravity", "claude", "codex"})
+_SHELL_PROCESS_NAMES = frozenset({"sh", "bash", "zsh", "dash", "fish"})
 
 _TOOL_NAME_MAP = {
     "run_command": "Bash",
@@ -124,8 +135,122 @@ def _translate_tool_call(tool_call: dict[str, Any]) -> tuple[str, dict[str, Any]
     return claude_name, tool_input, raw_name
 
 
+def _normalize_tool_use_id(raw_id: Any) -> str:
+    text = str(raw_id or "").strip()
+    if not text:
+        return ""
+    if _SAFE_TOOL_USE_ID_RE.fullmatch(text):
+        return text
+    return f"agy_{hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()[:32]}"
+
+
+def _find_repo_root(start: str) -> Path | None:
+    if not start:
+        return None
+    cur = Path(start)
+    try:
+        if not cur.exists():
+            cur = cur.parent
+        if cur.is_file():
+            cur = cur.parent
+        cur = cur.resolve()
+    except OSError:
+        return None
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _resolve_repo_hook(
+    rel_hook: str,
+    claude_env: dict[str, Any],
+    raw_tool_name: str,
+) -> tuple[str, str] | None:
+    rel_path = Path(rel_hook)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None
+    cwd = str(claude_env.get("cwd") or "")
+    start = cwd
+    if raw_tool_name in ("write_file", "edit_file"):
+        tool_input = claude_env.get("tool_input")
+        file_path = str(tool_input.get("file_path") or "") if isinstance(tool_input, dict) else ""
+        if file_path:
+            fp = Path(file_path)
+            if not fp.is_absolute() and cwd:
+                fp = Path(cwd) / fp
+            start = str(fp.parent)
+    repo_root = _find_repo_root(start)
+    if repo_root is None and start != cwd:
+        repo_root = _find_repo_root(cwd)
+    if repo_root is None:
+        return None
+    try:
+        hook_path = (repo_root / rel_path).resolve()
+        if not hook_path.is_relative_to(repo_root):
+            return None
+    except OSError:
+        return None
+    if not hook_path.is_file() or not os.access(hook_path, os.X_OK):
+        return None
+    run_cwd = str(repo_root)
+    if cwd and os.path.isdir(cwd):
+        try:
+            if Path(cwd).resolve().is_relative_to(repo_root):
+                run_cwd = cwd
+        except OSError:
+            pass
+    return shlex.quote(str(hook_path)), run_cwd
+
+
+def _resolve_agent_pid() -> int:
+    """Return the live host agent PID so PID-keyed trackers outlive this shim."""
+    existing = os.environ.get("CLAUDE_PID", "").strip()
+    if existing.isdigit() and int(existing) > 1:
+        return int(existing)
+    pid = os.getppid()
+    first_ppid = pid
+    non_shell_pid: int | None = None
+    for _ in range(8):
+        if pid <= 1:
+            break
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "ppid=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+            line = (proc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            break
+        if not line:
+            break
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            break
+        try:
+            parent_pid = int(parts[0])
+        except ValueError:
+            break
+        comm = os.path.basename(parts[1].strip()).lstrip("-").lower()
+        if comm in _AGENT_PROCESS_NAMES or comm.startswith(("agy-", "antigravity")):
+            return pid
+        if non_shell_pid is None and comm not in _SHELL_PROCESS_NAMES:
+            non_shell_pid = pid
+        if parent_pid == pid:
+            break
+        pid = parent_pid
+    return non_shell_pid or first_ppid
+
+
 def _to_claude_envelope(event: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    session_id = str(payload.get("conversationId") or "agy-session")
+    session_id = str(
+        payload.get("conversationId")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or "agy-session"
+    )
     cwd = _resolve_cwd(payload)
     transcript = str(payload.get("transcriptPath") or "")
     last_input = str(payload.get("lastUserInput") or "")
@@ -144,7 +269,7 @@ def _to_claude_envelope(event: str, payload: dict[str, Any]) -> tuple[dict[str, 
         claude_name, tool_input, raw_tool_name = _translate_tool_call(tc_dict)
         env["tool_name"] = claude_name
         env["tool_input"] = tool_input
-        env["tool_use_id"] = str(tc_dict.get("id") or "")
+        env["tool_use_id"] = _normalize_tool_use_id(tc_dict.get("id"))
         if event == "PostToolUse" and "error" in payload:
             env["error"] = payload.get("error")
     elif event == "PreInvocation":
@@ -216,11 +341,23 @@ def _map_updated_input_to_overwrite(raw_tool_name: str, updated: dict[str, Any])
     return out
 
 
-def _run_hook(cmd: str, claude_env: dict[str, Any], timeout_s: float) -> tuple[int, str, str]:
+def _run_hook(
+    cmd: str,
+    claude_env: dict[str, Any],
+    timeout_s: float,
+    *,
+    run_cwd: str | None = None,
+    agent_pid: int | None = None,
+) -> tuple[int, str, str]:
     sub_env = os.environ.copy()
     sub_env["CLAUDE_SESSION_ID"] = str(claude_env.get("session_id") or "")
     if "tool_name" in claude_env:
         sub_env["CLAUDE_TOOL_NAME"] = str(claude_env["tool_name"])
+    if agent_pid and agent_pid > 1:
+        sub_env["CLAUDE_PID"] = str(agent_pid)
+    effective_cwd = run_cwd if (run_cwd and os.path.isdir(run_cwd)) else None
+    if effective_cwd:
+        sub_env["CLAUDE_PROJECT_DIR"] = effective_cwd
     try:
         proc = subprocess.run(
             cmd,
@@ -229,6 +366,7 @@ def _run_hook(cmd: str, claude_env: dict[str, Any], timeout_s: float) -> tuple[i
             capture_output=True,
             shell=True,
             executable="/bin/bash",
+            cwd=effective_cwd,
             timeout=timeout_s,
             env=sub_env,
             check=False,
@@ -243,14 +381,18 @@ def handle(
     commands: list[str],
     payload: dict[str, Any],
     *,
+    repo_hooks: list[str] | None = None,
     only_if_contains: str = "",
     timeout_s: float = 10.0,
 ) -> dict[str, Any]:
-    if not commands:
+    repo_hook_list = list(repo_hooks or [])
+    if not commands and not repo_hook_list:
         return {"decision": "allow"} if event == "PreToolUse" else {}
 
     if event == "PreInvocation":
-        cmd_sig = hashlib.sha256("\0".join(commands).encode("utf-8")).hexdigest()
+        cmd_sig = hashlib.sha256(
+            "\0".join([*commands, *repo_hook_list]).encode("utf-8")
+        ).hexdigest()
         if _dedupe_pre_invocation(
             str(payload.get("conversationId") or ""),
             str(payload.get("lastUserInput") or ""),
@@ -267,16 +409,42 @@ def handle(
 
     claude_env, raw_tool_name = _to_claude_envelope(event, payload)
 
+    if (
+        event == "PostToolUse"
+        and raw_tool_name in ("write_file", "edit_file")
+        and str(payload.get("error") or "").strip()
+    ):
+        return {}
+
     if only_if_contains and event == "PreToolUse":
         haystack = json.dumps(claude_env.get("tool_input") or {}, ensure_ascii=False).lower()
         if only_if_contains.lower() not in haystack:
             return {"decision": "allow"}
 
+    default_cwd = str(claude_env.get("cwd") or "")
+    if not (default_cwd and os.path.isdir(default_cwd)):
+        default_cwd = None
+    commands_with_cwd: list[tuple[str, str | None]] = [(cmd, default_cwd) for cmd in commands]
+    for rel_hook in repo_hook_list:
+        resolved = _resolve_repo_hook(rel_hook, claude_env, raw_tool_name)
+        if resolved is not None:
+            commands_with_cwd.append(resolved)
+
+    if not commands_with_cwd:
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
+    agent_pid = _resolve_agent_pid()
     advisories: list[str] = []
     overwrite: dict[str, Any] = {}
 
-    for cmd in commands:
-        rc, stdout, stderr = _run_hook(cmd, claude_env, timeout_s)
+    for cmd, run_cwd in commands_with_cwd:
+        rc, stdout, stderr = _run_hook(
+            cmd,
+            claude_env,
+            timeout_s,
+            run_cwd=run_cwd,
+            agent_pid=agent_pid,
+        )
         obj = _parse_json_maybe(stdout)
         hs = obj.get("hookSpecificOutput") if isinstance(obj, dict) else None
 
@@ -352,6 +520,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Claude-dialect hook command to run (may be repeated).",
     )
     parser.add_argument(
+        "--run-repo",
+        action="append",
+        default=[],
+        help="Repo-relative executable hook path to run when present in the target git repo.",
+    )
+    parser.add_argument(
         "--only-if-contains",
         default="",
         help="For PreToolUse: fast-skip unless substring appears in translated tool_input.",
@@ -373,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             event,
             args.run,
             payload,
+            repo_hooks=args.run_repo,
             only_if_contains=args.only_if_contains,
             timeout_s=args.timeout,
         )
