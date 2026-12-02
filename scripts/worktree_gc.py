@@ -45,7 +45,8 @@ apply --strip-idle-caches-min N: also delete the derived caches (.venv, .uv-cach
   inside and nothing touched for N minutes; a live lock keeps the tree, never its
   caches (audit marks would-strip)
 apply --prune-pytest-hours N: also delete pytest-of-<user> basetemp dirs untouched for N
-  hours whose pytest has exited (audit marks would-prune-pytest)
+  hours whose pytest has exited, and arena's per-run arena-pytest-* basetemps idle for an
+  hour with no process inside (audit marks would-prune-pytest)
 prune: only those two steps; never removes a worktree (the low-disk guard's mode). It
   skips the removal audit, strips Cargo target/ trees first and bounds each git call; a
   tree whose call runs over keeps its caches
@@ -4367,7 +4368,7 @@ def plan_pytest_prune(
     holders: dict[str, list[int]],
     now: float | None = None,
     basetemps: Sequence[Path] = (),
-    open_files=_open_files_under,
+    open_files: Callable[[Path], bool] | None = None,
 ) -> list[tuple[Path, float]]:
     """(dir, hours idle) for pytest basetemp dirs untouched for ``max_age_h`` whose run exited.
 
@@ -4418,7 +4419,7 @@ def plan_pytest_prune(
         age_h = (now - newest) / 3600.0 if newest is not None else 0.0
         if age_h < ARENA_BASETEMP_IDLE_H or holders_for(entry, holders):
             continue
-        if open_files(entry):
+        if (open_files or _open_files_under)(entry):
             continue
         out.append((entry, age_h))
     return out
@@ -5154,7 +5155,8 @@ def _main() -> int:
         default=None,
         metavar="N",
         help="delete pytest-of-<user> basetemp dirs (pytest-N, garbage-*) untouched for "
-        "N hours with no live .lock pid and no process inside; audit marks would-prune-pytest",
+        "N hours with no live .lock pid and no process inside, plus arena-pytest-* "
+        "basetemps idle 1 h with no cwd or open file inside; audit marks would-prune-pytest",
     )
     ap.add_argument(
         "--unmerged-idle-hours",

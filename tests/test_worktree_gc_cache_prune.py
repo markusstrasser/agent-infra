@@ -537,7 +537,7 @@ def test_arena_basetemps_idle_an_hour_with_no_holder_are_pruned(tmp_path: Path) 
     assert fresh.exists() and cwd_held.exists() and file_held.exists() and busy.exists()
 
 
-def test_open_files_under_sees_a_held_file_and_reads_failure_as_held(tmp_path: Path) -> None:
+def test_open_files_under_sees_a_held_file(tmp_path: Path) -> None:
     held = tmp_path / "held"
     held.mkdir()
     quiet = tmp_path / "quiet"
