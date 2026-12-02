@@ -692,6 +692,60 @@ def check_launchd_spawn_health() -> list[Check]:
     ]
 
 
+FSEVENTSD_RSS_WARN_BYTES = 4 << 30
+SWAP_USED_WARN_BYTES = 16 << 30
+_SWAP_USED = re.compile(r"used = ([\d.]+)([KMGT])")
+_UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+def parse_swap_used(text: str) -> int | None:
+    """Bytes of swap in use from `sysctl vm.swapusage` ("... used = 10540.88M ...")."""
+    m = _SWAP_USED.search(text or "")
+    return int(float(m.group(1)) * _UNITS[m.group(2)]) if m else None
+
+
+def parse_fseventsd_rss(text: str) -> int | None:
+    """Bytes of fseventsd RSS from `ps -axo rss=,comm=` (RSS in KiB); None if absent."""
+    for line in (text or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].rstrip().endswith("/fseventsd"):
+            return int(parts[0]) * 1024
+    return None
+
+
+def check_memory_pressure(
+    swap_used: int | None = None,
+    fseventsd_rss: int | None = None,
+    *,
+    read: bool = True,
+) -> list[Check]:
+    """Warn when swap or fseventsd's RSS shows file churn is eating the Mac.
+
+    On 2026-12-02 the 18 GB Mac reached 34 GB of swap with fseventsd at 28 GB RSS: hooks
+    and test runs left ~110k files in /tmp that nothing reaped, and fseventsd tracks every
+    create/unlink. Thresholds: fseventsd > 4 GB, swap > 16 GB.
+    """
+    if read:
+        swap_used = parse_swap_used(run(["sysctl", "vm.swapusage"]) or "")
+        fseventsd_rss = parse_fseventsd_rss(run(["ps", "-axo", "rss=,comm="]) or "")
+    c = Check("host:memory-pressure", "global")
+    gib = 1 << 30
+    alarms = []
+    if fseventsd_rss is not None and fseventsd_rss > FSEVENTSD_RSS_WARN_BYTES:
+        alarms.append(
+            f"fseventsd RSS {fseventsd_rss / gib:.1f} GB > 4 GB (file churn: reap /tmp, "
+            "pytest basetemps, worktrees; restarting fseventsd needs sudo)"
+        )
+    if swap_used is not None and swap_used > SWAP_USED_WARN_BYTES:
+        alarms.append(f"swap used {swap_used / gib:.1f} GB > 16 GB")
+    if alarms:
+        return [c.warn("; ".join(alarms))]
+    if swap_used is None or fseventsd_rss is None:
+        missing = [n for n, v in (("swap", swap_used), ("fseventsd", fseventsd_rss)) if v is None]
+        return [c.warn(f"[DEGRADED] could not read {', '.join(missing)}")]
+    return [c.ok(f"swap {swap_used / gib:.1f} GB, fseventsd {fseventsd_rss / gib:.2f} GB")]
+
+
 def check_janitor_receipts() -> list[Check]:
     """Silent-motor death plane (observe 2026-08-11 B3 v1).
 
@@ -1492,6 +1546,7 @@ def run_all_checks(project_filter: str | None = None) -> list[Check]:
         all_checks.extend(check_launchd_job_health())
         all_checks.extend(check_agentlogs_archive_recency())
         all_checks.extend(check_janitor_receipts())
+        all_checks.extend(check_memory_pressure())
         all_checks.extend(check_uv_tool_editables())
         all_checks.extend(check_uv_tool_dep_drift())
         all_checks.extend(check_approval_tiers())
