@@ -336,5 +336,22 @@ fingerprint.
 | retired attempts | agent-infra `decisions/2026-03-17-shared-knowledge-substrate.md`; `.claude/rules/vetoed-decisions.md` |
 
 Full per-repo detail: `.scratch/substrate-trace/{A,B,C,D}-*.md` + `00-backbone-timeline.md`.
-```
-```
+
+---
+
+## Revisions
+
+### 2026-12-01 — Epilogue: why ERA 3 (`claimcore` / public KG) was killed and the structural caching limit
+
+Eight days after this memo was written, the 2026-06-29 kill-switch evals (`evals/DECISIONS.md` row `substrate-frontier-killswitch`; `evals/frontier_verify_edge/EXPERIMENT.md`; `evals/frontier_incorpus_edge/{MULTIHOP_FINDINGS,DRIFT_FINDINGS}.md`) found **no capability edge over a tooled frontier agent** on public biomedical knowledge, and the 5-package claim-KG stack (225 files, ~62K LOC) was deleted on 2026-07-06 (`substrate@5fbe9e7`; tag `claimcore-kg-archive-20260706`).
+
+- **Fundamental limit (the public-graph pincer):** Even with the KG steel-manned as the oracle, a frontier agent + web search tied or beat it across every public slice — S4 drift 9/9, S5 ClinVar corroboration 9/9 (once a real agent reading NCBI eutils replaced Exa `/answer`), S6 buried single-paper facts 12/12 (0 confab/0 abstain, reaching paywalled papers), and S7 2-hop `gene→disease→phenotype` completeness (~85–90% true recall, higher precision than the KG's 92%, and broader coverage on genes like `RTN4IP1`: 34 vs 10 features).
+  1. *Curated public sources* (ClinVar, GenCC, HPOA, MONDO, OMIM): every hop is independently public, so a frontier agent re-fuses them live — fresher and cleaner than a pre-joined local copy.
+  2. *LLM-extracted triples* (`corpus-extract`): write-time compression bakes in ER wrong-binding (`CFTR→CLDN10`, `CYP2C19→CYP2C9`) and extraction noise (8% in S7), sitting *below* query-time reading as base models improve.
+  3. *Deferred structure:* external 2024–2026 literature (`substrate/docs/research/2026-06-30-kg-vs-agentic-search-and-eval-fairness.md`, incl. LazyGraphRAG) confirms pre-materialized public graphs rarely beat query-time agentic retrieval.
+- **Execution mistakes that compounded it:** (a) the one genuine edge a fresh stateless agent cannot replicate — S8 standing drift / proactive invalidation — was left unrealized (1.7% retraction coverage, age-flagging instead of change-detection, broken `clinvar:clinvar` join) and **filtered out all 3.48M VUS (77% of ClinVar) at ingest**, monitoring stable Pathogenic/Benign calls (0.08% drift) while excluding the volatile VUS that actually reclassify; (b) 62K LOC and 30 ADRs were built before running the tooled-agent baseline; (c) what survived (`genomics` 254-stage deterministic derivation + a small standing drift script over ~52 private VUS + typed `results/` dir, per `substrate/docs/decisions/2026-06-30-genome-toolkit-thin-consumer-no-kg.md`) did not need a KG.
+- **Transferable design rule (applies to `frontier` and any future local knowledge cache/graph):** Never build or expand a heavy local cache of public, already-indexed knowledge without first beating a real tooled frontier agent (not single-shot RAG or `/answer` APIs). Local caches/indexes earn carrying cost only where a live search agent is **structurally blind**:
+  1. **Private/local state** (personal genome `results/`, 13K X bookmarks, local `~/Projects/*/research/` memos, pointer-disposition ledger).
+  2. **Standing deltas / proactive drift over time** (VUS reclassifications, recent upstream commits in tracked repos).
+  3. **Exhaustive denominator / zero-citation sweeps** (all 1,000+ arXiv submissions in 72 h via `frontier scan`, where web search only samples viral/SEO hits).
+  4. **Deterministic parsing or signals external search does not expose** (`frontier read` HTML section/appendix/caveat slicing, GitHub taste-neighbor star graphs).
