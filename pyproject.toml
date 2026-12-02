@@ -40,6 +40,10 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 pythonpath = ["scripts"]
+# Parallel by default (pytest-xdist): tests/ + scripts/tests/ took ~11 min serial.
+# loadgroup spreads tests one by one, except tests marked xdist_group, which share a
+# worker. Serial run: `-n 0` (or `-o addopts=`). A later -n on the command line wins.
+addopts = "-n 6 --dist loadgroup"
 
 [dependency-groups]
 dev = [
