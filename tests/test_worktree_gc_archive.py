@@ -59,6 +59,7 @@ def repo(tmp_path: Path) -> Path:
 def _no_real_temp_roots_or_lsof(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fence: no test may prune the real pytest-of-<user> or read the real txt-mapping scan."""
     monkeypatch.setattr(worktree_gc, "pytest_temp_roots", list)
+    monkeypatch.setattr(worktree_gc, "arena_pytest_basetemps", list)
     monkeypatch.setattr(worktree_gc, "live_mapped_holders", lambda: {"/nowhere": [1]})
 
 

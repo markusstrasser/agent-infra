@@ -47,6 +47,7 @@ def fenced_scans(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(worktree_gc, "live_mapped_holders", lambda: {"/nowhere": [1]})
     monkeypatch.setattr(worktree_gc, "daemon_pids", lambda _pids: set())
     monkeypatch.setattr(worktree_gc, "pytest_temp_roots", list)
+    monkeypatch.setattr(worktree_gc, "arena_pytest_basetemps", list)
     monkeypatch.setattr(janitor_receipt, "RECEIPT_DIR", tmp_path / "receipts")
 
 

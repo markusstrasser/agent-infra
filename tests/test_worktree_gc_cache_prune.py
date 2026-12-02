@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import worktree_gc
 from worktree_gc import delete_tree, holders_for, plan_pytest_prune, strip_candidates
 
+# Captured before the autouse fixture stubs it, for the discovery test.
+REAL_ARENA_BASETEMPS = worktree_gc.arena_pytest_basetemps
+
 MINUTE = 60.0
 GUARD_FLAGS = ("--strip-idle-caches-min", "30", "--prune-pytest-hours", "2", "--no-size")
 NO_HOLDER = {"/nowhere": [1]}
@@ -47,6 +50,7 @@ def _fence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """No test prunes the real pytest-of-<user> or reads the real txt-mapping scan, and
     read-only fixtures are made writable again so pytest's own cleanup never chokes on them."""
     monkeypatch.setattr(worktree_gc, "pytest_temp_roots", list)
+    monkeypatch.setattr(worktree_gc, "arena_pytest_basetemps", list)
     monkeypatch.setattr(worktree_gc, "live_mapped_holders", lambda: dict(NO_HOLDER))
     yield
     worktree_gc.make_writable(tmp_path)
@@ -496,6 +500,61 @@ def test_old_exited_pytest_basetemps_are_pruned_read_only_included(tmp_path: Pat
     assert (root / "pytest-current").is_symlink()
 
 
+def _arena_basetemp(base: Path, name: str, hours: float) -> Path:
+    """An `arena-pytest-*` basetemp the way arena's conftest lays it out under xdist."""
+    entry = base / name
+    _read_only_tree(entry / "popen-gw0" / "test_thing0" / "materialized")
+    for p in [entry, entry / "popen-gw0", entry / "popen-gw0" / "test_thing0"]:
+        p.chmod(0o755)
+    stamp = time.time() - hours * 3600
+    for p in [entry, *entry.rglob("*")]:
+        os.utime(p, (stamp, stamp), follow_symlinks=False)
+    return entry
+
+
+def test_arena_basetemps_idle_an_hour_with_no_holder_are_pruned(tmp_path: Path) -> None:
+    """POSITIVE CONTROL: before arena_pytest_basetemps, these dirs were never planned."""
+    leaked = _arena_basetemp(tmp_path, "arena-pytest-leak1", hours=1.5)
+    fresh = _arena_basetemp(tmp_path, "arena-pytest-fresh", hours=0.5)
+    cwd_held = _arena_basetemp(tmp_path, "arena-pytest-cwd", hours=3)
+    file_held = _arena_basetemp(tmp_path, "arena-pytest-open", hours=3)
+    # A deep write inside an old dir (a live suite's newest test) keeps the whole basetemp.
+    busy = _arena_basetemp(tmp_path, "arena-pytest-busy", hours=3)
+    (busy / "popen-gw0" / "test_new0").mkdir()
+    holders = {str((cwd_held / "popen-gw0").resolve()): [4242]}
+
+    plan = plan_pytest_prune(
+        [],
+        2,
+        holders,
+        basetemps=[leaked, fresh, cwd_held, file_held, busy],
+        open_files=lambda path: path == file_held,
+    )
+    assert [p for p, _age_h in plan] == [leaked]
+    for path, _age_h in plan:
+        assert delete_tree(path)
+    assert not leaked.exists()
+    assert fresh.exists() and cwd_held.exists() and file_held.exists() and busy.exists()
+
+
+def test_open_files_under_sees_a_held_file_and_reads_failure_as_held(tmp_path: Path) -> None:
+    held = tmp_path / "held"
+    held.mkdir()
+    quiet = tmp_path / "quiet"
+    quiet.mkdir()
+    with (held / "f").open("w"):
+        assert worktree_gc._open_files_under(held)
+    assert not worktree_gc._open_files_under(quiet)
+
+
+def test_arena_basetemps_found_in_temp_bases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "arena-pytest-abc").mkdir()
+    (tmp_path / "arena-test-cloud-abc").mkdir()
+    (tmp_path / "arena-pytest-link").symlink_to(tmp_path / "arena-pytest-abc")
+    monkeypatch.setattr(worktree_gc, "_temp_bases", lambda: [tmp_path, tmp_path])
+    assert REAL_ARENA_BASETEMPS() == [tmp_path / "arena-pytest-abc"]
+
+
 def test_guard_prunes_pytest_basetemps_through_main(
     repo: Path,
     tmp_path: Path,
@@ -504,12 +563,16 @@ def test_guard_prunes_pytest_basetemps_through_main(
 ) -> None:
     root = tmp_path / "pytest-of-someone"
     old = _basetemp(root, "pytest-7", hours=5)
+    arena = _arena_basetemp(tmp_path, "arena-pytest-main", hours=5)
     monkeypatch.setattr(worktree_gc, "pytest_temp_roots", lambda: [root])
+    monkeypatch.setattr(worktree_gc, "arena_pytest_basetemps", lambda: [arena])
+    monkeypatch.setattr(worktree_gc, "_open_files_under", lambda path: False)
     rc, audit = _main(monkeypatch, capsys, "audit", "--repo", str(repo), *GUARD_FLAGS, holders=NO_HOLDER)
     assert rc == 0 and f"would-prune-pytest {old}" in audit and old.exists()
     rc, out = _main(monkeypatch, capsys, "prune", "--repo", str(repo), *GUARD_FLAGS, holders=NO_HOLDER)
-    assert rc == 0 and f"PRUNED-PYTEST {old}" in out and "pruned 1/1 pytest temp dirs" in out
-    assert not old.exists()
+    assert rc == 0 and f"PRUNED-PYTEST {old}" in out and f"PRUNED-PYTEST {arena}" in out
+    assert "pruned 2/2 pytest temp dirs" in out
+    assert not old.exists() and not arena.exists()
 
 
 def test_delete_tree_enters_a_mode_000_directory(tmp_path: Path) -> None:

@@ -173,7 +173,7 @@ import tempfile
 import time
 import uuid
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -4229,8 +4229,8 @@ def _work_on_main(row: WorktreeRow) -> bool:
 _PYTEST_ENTRY = re.compile(r"pytest-\d+|garbage-[0-9a-f-]+")
 
 
-def pytest_temp_roots() -> list[Path]:
-    """Every `pytest-of-<user>` directory a lane's pytest can have written.
+def _temp_bases() -> list[Path]:
+    """Every directory `tempfile.gettempdir()` can be for a lane's pytest.
 
     pytest roots basetemp at `tempfile.gettempdir()`: $TMPDIR (/var/folders/…/T) in a login
     shell, /tmp where TMPDIR is unset. A launchd job need not inherit TMPDIR, so the per-user
@@ -4249,20 +4249,89 @@ def pytest_temp_roots() -> list[Path]:
             bases.append(Path(out.stdout.strip()))
     except (OSError, subprocess.SubprocessError):
         pass
-    roots: list[Path] = []
+    return bases
+
+
+def _unique_dirs(paths) -> list[Path]:
+    out: list[Path] = []
     seen: set[Path] = set()
-    for base in bases:
-        root = base / f"pytest-of-{getpass.getuser()}"
+    for path in paths:
         try:
-            if root.is_symlink() or not root.is_dir():
+            if path.is_symlink() or not path.is_dir():
                 continue
-            resolved = root.resolve()
+            resolved = path.resolve()
         except OSError:
             continue
         if resolved not in seen:
             seen.add(resolved)
-            roots.append(root)
-    return roots
+            out.append(path)
+    return out
+
+
+def pytest_temp_roots() -> list[Path]:
+    """Every `pytest-of-<user>` directory a lane's pytest can have written."""
+    user = getpass.getuser()
+    return _unique_dirs(base / f"pytest-of-{user}" for base in _temp_bases())
+
+
+# arena's tools/conftest.py gives each run its own `--basetemp $TMPDIR/arena-pytest-XXXX` (so
+# concurrent suites stop rotating each other's tmp_path trees away) and removes it at exit. A
+# killed run leaves it behind, outside every `pytest-of-<user>` root, with no `.lock`: pytest
+# writes none into an explicit basetemp.
+ARENA_BASETEMP_GLOB = "arena-pytest-*"
+ARENA_BASETEMP_IDLE_H = 1.0
+
+
+def arena_pytest_basetemps() -> list[Path]:
+    """Every per-run `arena-pytest-*` basetemp in the temp dirs pytest can use."""
+    found: list[Path] = []
+    for base in _temp_bases():
+        try:
+            found.extend(sorted(base.glob(ARENA_BASETEMP_GLOB)))
+        except OSError:
+            continue
+    return _unique_dirs(found)
+
+
+def _open_files_under(path: Path) -> bool:
+    """True if any process holds a file open under ``path``, or lsof cannot say.
+
+    `lsof +D` exits 1 when it finds nothing; any other failure is read as "held".
+    """
+    try:
+        result = subprocess.run(
+            [LSOF, "-t", "+D", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if result.returncode == 0:
+        return bool(result.stdout.strip())
+    return not (result.returncode == 1 and not result.stdout.strip())
+
+
+def _newest_mtime(path: Path, depth: int) -> float | None:
+    """Newest mtime of ``path`` and its entries down to ``depth`` levels (no symlinks)."""
+    stamps = [m for m in [_mtime(path)] if m is not None]
+    if depth > 0:
+        try:
+            children = list(path.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    m = _newest_mtime(child, depth - 1)
+                else:
+                    m = _mtime(child)
+            except OSError:
+                m = None
+            if m is not None:
+                stamps.append(m)
+    return max(stamps) if stamps else None
 
 
 def _pytest_lock_live(entry: Path, now: float, max_age_h: float) -> bool:
@@ -4297,6 +4366,8 @@ def plan_pytest_prune(
     max_age_h: float | None,
     holders: dict[str, list[int]],
     now: float | None = None,
+    basetemps: Sequence[Path] = (),
+    open_files=_open_files_under,
 ) -> list[tuple[Path, float]]:
     """(dir, hours idle) for pytest basetemp dirs untouched for ``max_age_h`` whose run exited.
 
@@ -4306,6 +4377,10 @@ def plan_pytest_prune(
     delete, so its mtime never ages; on 2026-09-29 all 11 garbage dirs were re-stamped
     within the same second, twice in half an hour. A live `.lock` pid or a process cwd
     inside keeps any dir.
+
+    Each of ``basetemps`` (arena's per-run `arena-pytest-*` dirs) is judged whole: it goes
+    once nothing under it changed for ``ARENA_BASETEMP_IDLE_H`` (two levels deep, so xdist's
+    `popen-gwN/test_x0` counts), no process cwd is inside, and lsof finds no open file in it.
     """
     if max_age_h is None:
         return []
@@ -4338,6 +4413,14 @@ def plan_pytest_prune(
             age_h = (now - max(stamps)) / 3600.0 if stamps else 0.0
             if entry.name.startswith("garbage-") or age_h >= max_age_h:
                 out.append((entry, age_h))
+    for entry in basetemps:
+        newest = _newest_mtime(entry, 2)
+        age_h = (now - newest) / 3600.0 if newest is not None else 0.0
+        if age_h < ARENA_BASETEMP_IDLE_H or holders_for(entry, holders):
+            continue
+        if open_files(entry):
+            continue
+        out.append((entry, age_h))
     return out
 
 
@@ -4897,7 +4980,12 @@ def prune_caches(
             )
     enter_phase("plan-pytest")
     pytest_plan = (
-        plan_pytest_prune(pytest_temp_roots(), args.prune_pytest_hours, cwd_holders)
+        plan_pytest_prune(
+            pytest_temp_roots(),
+            args.prune_pytest_hours,
+            cwd_holders,
+            basetemps=arena_pytest_basetemps(),
+        )
         if args.prune_pytest_hours is not None
         else []
     )
@@ -5271,7 +5359,12 @@ def _main() -> int:
                 file=sys.stderr,
             )
     pytest_plan = (
-        plan_pytest_prune(pytest_temp_roots(), args.prune_pytest_hours, cwd_holders)
+        plan_pytest_prune(
+            pytest_temp_roots(),
+            args.prune_pytest_hours,
+            cwd_holders,
+            basetemps=arena_pytest_basetemps(),
+        )
         if args.prune_pytest_hours is not None
         else []
     )

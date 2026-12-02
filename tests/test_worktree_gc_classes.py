@@ -43,6 +43,7 @@ def fence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     monkeypatch.setattr(worktree_gc, "ARCHIVE_ROOT", tmp_path / "archive")
     monkeypatch.setattr(worktree_gc, "find_stranded", lambda *a, **kw: [])
     monkeypatch.setattr(worktree_gc, "pytest_temp_roots", list)
+    monkeypatch.setattr(worktree_gc, "arena_pytest_basetemps", list)
     monkeypatch.setattr(worktree_gc, "live_cwd_holders", lambda: {"/nowhere": [1]})
     monkeypatch.setattr(worktree_gc, "live_mapped_holders", lambda: {"/nowhere": [1]})
     monkeypatch.setitem(sys.modules, "janitor_receipt", None)
