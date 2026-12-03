@@ -1,6 +1,6 @@
 # 2TBPNY cleanup candidates — status 2026-12-02
 
-Read-only check. Nothing was deleted. Sizes are `du -sk` allocated sizes measured 2026-12-02 ~23:10 PST; free space at that time was **36 GiB** (1.8 TiB volume, 99% full).
+Read-only check. Nothing was deleted. Sizes are `du -sk` allocated sizes measured 2026-12-02 ~23:10–23:32 PST, top-level directories and each named sub-path, except the corpus >2 GB twins figure, which is carried over from 2026-11-27; free space at that time was **36 GiB** (1.8 TiB volume, 99% full).
 
 ## Where the earlier reports live
 
@@ -13,13 +13,13 @@ Neither earlier report was written to a file; both exist only as chat transcript
 
 | Candidate | Size now | Notes |
 |---|---:|---|
-| Genomics archives: `genomics-cache-archive` (109.4), `genomics-relocated` (37.4), `backups/genomics-cache-20261102` (~13), `scratch-archive/genomics-e5c8db34-20261103` (7.0), `archive/genomics-cache-2026-10-22` (~3.3) | ~170 GiB | Oct 15–20 intake/suite dumps (`handoff-1015` 45 GiB, `test-full-suite` 36 GiB); 0% APFS-compressed JSON/XML/logs. Delete, or APFS-compress for 5–8×. `genomics-relocated/test-full-suite/.moved-src-*` (14 dirs, 1.3 GiB) were verified duplicates on 11-26. Note `genomics/.claude/worktrees/intake-suite-src` is locked as the handoff-1015 source tree. |
+| Genomics archives: `genomics-cache-archive` (109.4), `genomics-relocated` (37.4), `backups/genomics-cache-20261102` (12.9), `scratch-archive/genomics-e5c8db34-20261103` (7.0), `archive/genomics-cache-2026-10-22` (3.3) | ~170 GiB | Oct 15–20 intake/suite dumps (`handoff-1015` 45.8 GiB, `test-full-suite` 36.4 GiB); 0% APFS-compressed JSON/XML/logs. Delete, or APFS-compress for 5–8×. `genomics-relocated/test-full-suite/.moved-src-*` (14 dirs, 1.3 GiB) were verified duplicates on 11-26. Note `genomics/.claude/worktrees/intake-suite-src` is locked as the handoff-1015 source tree. |
 | `Monero/blockchain/lmdb/data.mdb` | 62.9 GiB | Idle since 2026-07-03; no `monerod` running. Re-syncable. Wallets are separate in `backups/monero/wallets`. |
-| `arena-data` obsolete subdirs (`learner-checkpoints` 31, `bot-learner-active-1124` 6.8, `ratchet-old-sweeps` 4.3, `backups/ratchet-lockstep-2026-11-15` 2.0) + unlinked `arena-cache-archive` cold dirs (16.7) | 44–61 GiB | Checkpoints use observation versions main no longer loads (per arena memory note `arena-data-backup-2tbpny.md`). |
-| `corpus/` uncompressed >2 GB files | 43 GiB (drop twins) / 100+ GiB (zstd the rest) | CFPB complaints stored 5×; `fec/itcont.txt`, `cdc_natality`, `gleif_lei`, `fec_bulk`, `courtlistener` sit beside compressed archives. |
-| `wow-335a/ChromieCraft_3.3.5a.zip` | ~16 GiB | Unpacked copy at `~/Projects/wow-335a/client`, but arena notes call the zip the clean source for regenerating maps/vmaps/DBCs. |
-| `sbayesrc_gap_compute/{raw,cojo}` | ~10 of 14.1 GiB | `genomics/docs/ops/2026-08-31-storage-reclaim-plan.md` says upload `raw` to B2 first. |
-| `projects-offload/*/.venv` | ~4 GiB | Rebuildable. **Keep `projects-offload/pitchtest` itself**: `~/Projects/pitchtest` is a symlink to it, it holds the shared `.git`, and its 7 worktrees sit inside it. |
+| `arena-data` obsolete subdirs (`learner-checkpoints` 31, `bot-learner-active-1124` 6.8, `ratchet-old-sweeps` 4.3, `backups/ratchet-lockstep-2026-11-15` 2.0) + unlinked `arena-cache-archive` cold dirs (16.7) | 44.2 + 16.7 = 60.9 GiB | Checkpoints use observation versions main no longer loads (per arena memory note `arena-data-backup-2tbpny.md`). |
+| `corpus/` uncompressed >2 GB files | 43 GiB (drop twins, 11-27 figure) / 100+ GiB (zstd the rest) | CFPB complaints stored 5× (`corpus/cfpb` 17.3 + `corpus/cfpb_complaints` 9.3 GiB now); `fec/itcont.txt`, `cdc_natality`, `gleif_lei`, `fec_bulk`, `courtlistener` sit beside compressed archives. |
+| `wow-335a/ChromieCraft_3.3.5a.zip` | 16.5 GiB | Unpacked copy at `~/Projects/wow-335a/client`, but arena notes call the zip the clean source for regenerating maps/vmaps/DBCs. |
+| `sbayesrc_gap_compute/{raw,cojo}` | 10.0 of 14.1 GiB (5.6 + 4.4) | `genomics/docs/ops/2026-08-31-storage-reclaim-plan.md` says upload `raw` to B2 first. |
+| `projects-offload/*/.venv` | 4.0 GiB | Rebuildable. **Keep `projects-offload/pitchtest` itself**: `~/Projects/pitchtest` is a symlink to it, it holds the shared `.git`, and its 7 worktrees sit inside it. |
 | `tmp/w11-s1-profiler.I6rsEvdm` (9.3) + `tmp/w11-s1-source-probe` (1.7) | 11 GiB | New 2026-11-28 scratch; owner not identified. |
 
 **Do not delete** `medical-ontology/umls/downloads/umls-2025AB-full.zip`. The 11-27 report found no code references, but `personal/docs/operations/todos.md:1501` names it as the input for the UMLS reference database that hasn't been built yet.
