@@ -77,3 +77,15 @@ def test_turn_export_can_include_subagents_and_writes_atomically(tmp_path: Path)
     assert (count, sessions) == (7, 4)
     assert output.read_text().count("\n") == 7
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_session_in_live_and_history_is_exported_once_from_live() -> None:
+    live, history = fixture_db(), fixture_db()
+    history.execute("UPDATE events SET text = 'stale history copy' WHERE event_id = 'e1'")
+    seen: set[str] = set()
+    records = [
+        *turn_export.iter_turn_records(live, skip_sessions=seen),
+        *turn_export.iter_turn_records(history, skip_sessions=seen),
+    ]
+    assert [r["id"] for r in records] == ["claude:s4:e8", "codex:s1:e1", "codex:s1:e3"]
+    assert records[1]["text"] == "Should we keep the turn index?"
