@@ -742,8 +742,9 @@ plans-json:
 # grow (~0.5GB/day) but never loses history. Live retention is a pure
 # performance knob (30d, operator call 2026-07-05 — measured 2026-07-14: ~500MB/day
 # → ~15GB steady state at 30d; ingest-side size levers filed in improvement-log);
-# history >30d lives on 2TBPNY: `sqlite3 -cmd "ATTACH '<snapshot>' AS old"` for
-# forensic who/whence lookups past the window.
+# history >30d lives on 2TBPNY in history.db (searchable: `agentlogs search --all`,
+# `agentlogs sql --history`; tool output capped to 1 KB head + tail) and in the
+# snapshot series (complete, for forensic who/whence: ATTACH a decompressed one).
 # Prune runs ONLY after PRAGMA integrity_check passes on the fresh archive.
 [group('sessions')]
 agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
@@ -800,6 +801,12 @@ agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
         zstd -T0 -q --rm -f "$out"
     fi
     echo "[$(date +%H:%M:%S)] archived: $out.zst (sessions=$n, integrity=ok)"
+    # Sessions leaving the live window go into the searchable history store
+    # first (`agentlogs search --all`); append fails unless every one landed,
+    # and then nothing is pruned.
+    echo "[$(date +%H:%M:%S)] history append (sessions older than {{keep_days}}d)..."
+    uv run agentlogs history append --keep-days "{{keep_days}}" --history-db "{{dest}}/history.db" \
+        || { echo "FAIL: history append; prune skipped so no session leaves search" >&2; exit 1; }
     echo "[$(date +%H:%M:%S)] prune (keep_days={{keep_days}})..."
     uv run agentlogs prune --keep-days "{{keep_days}}" --yes --wait-seconds 1800
     # fail-loud post-check: success is a verified post-condition, not an echo

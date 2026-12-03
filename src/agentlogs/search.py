@@ -64,6 +64,7 @@ def search_sessions(
     since: str | None = None,
     until: str | None = None,
     limit: int = 50,
+    raw_fts: bool = False,
 ) -> list[SessionHit]:
     """Sessions whose events contain the FTS query, ranked by match count.
 
@@ -119,7 +120,7 @@ def search_sessions(
         ORDER BY m.matching_events DESC, m.start_ts DESC
         LIMIT ?
     """
-    fts_q = _fts_query(query)
+    fts_q = query if raw_fts else _fts_query(query)
     params: list[object] = [fts_q, *filters_params, fts_q, limit]
 
     return [
@@ -147,6 +148,7 @@ def search_events(
     until: str | None = None,
     kind: str | None = None,
     limit: int = 100,
+    raw_fts: bool = False,
 ) -> list[EventHit]:
     """Events matching the FTS query."""
     sql = """
@@ -160,7 +162,7 @@ def search_events(
         JOIN sessions s ON s.session_pk = r.session_pk
         WHERE events_fts MATCH ?
     """
-    params: list[object] = [_fts_query(query)]
+    params: list[object] = [query if raw_fts else _fts_query(query)]
     if vendor:
         sql += " AND s.vendor = ?"
         params.append(vendor)

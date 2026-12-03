@@ -6,6 +6,9 @@ Subcommands:
   show      Pretty-print a session transcript
   recent    List recent sessions
   query     Run a named analytical SQL query
+  sql       Run your own read-only SQL (live store, or --history)
+  describe  Schema, samples and search syntax, generated from the store
+  history   Merge snapshots / pre-prune sessions into the history store
   stats     DB size, per-vendor counts, indexer health
   who       Code line/range → the session/model that authored it (blame + agentlogs)
   whence    A session → the code it produced (v_session_commits)
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -72,8 +76,15 @@ def _make_parser() -> argparse.ArgumentParser:
     s_search = sub.add_parser("search", help="FTS search across events/sessions")
     s_search.add_argument(
         "query",
-        help="literal search text; punctuation and paths are treated as terms, not FTS syntax",
+        help="literal search text; punctuation and paths are treated as terms, not FTS syntax "
+             "(pass --fts for FTS5 syntax)",
     )
+    s_search.add_argument("--fts", action="store_true",
+                          help='pass the query to FTS5 as written: "phrase", a OR b, NOT, '
+                               "prefix*, NEAR(a b, 5)")
+    s_search.add_argument("--all", action="store_true",
+                          help="also search the history store (sessions past the 30-day live "
+                               "window; on 2TBPNY)")
     s_search.add_argument("--mode", choices=["session", "event"], default="session")
     s_search.add_argument("--vendor")
     s_search.add_argument("--project")
@@ -105,6 +116,30 @@ def _make_parser() -> argparse.ArgumentParser:
     s_query.add_argument("--param", action="append", default=[],
                          help="Parameter in key=value form (repeatable)")
     s_query.add_argument("--format", choices=["table", "json"], default="table")
+
+    # sql / describe
+    s_sql = sub.add_parser("sql", help="Run read-only SQL against the store (see `describe`)")
+    s_sql.add_argument("statement", help="one SQL statement; the connection is read-only")
+    s_sql.add_argument("--history", action="store_true", help="run against the history store")
+    s_sql.add_argument("--limit", type=int, default=200, help="max rows printed (0 = all)")
+    s_sql.add_argument("--format", choices=["table", "json"], default="table")
+    s_desc = sub.add_parser("describe", help="Schema, sample rows and search syntax for agents")
+    s_desc.add_argument("--history", action="store_true", help="describe the history store")
+
+    # history
+    s_hist = sub.add_parser("history", help="Maintain the history store (sessions past the live window)")
+    hsub = s_hist.add_subparsers(dest="history_cmd", required=True)
+    h_merge = hsub.add_parser("merge", help="Merge decompressed snapshots, newest first")
+    h_merge.add_argument("sources", nargs="+", help="agentlogs .db files (not .zst)")
+    h_merge.add_argument("--bulk", action="store_true",
+                         help="drop FTS triggers and rebuild the index once at the end")
+    h_append = hsub.add_parser("append", help="Merge live sessions about to be pruned; "
+                                              "fails unless all landed")
+    h_append.add_argument("--keep-days", type=int, default=30)
+    hsub.add_parser("stats", help="History store size and session range")
+    for h in (h_merge, h_append):
+        h.add_argument("--history-db", default=None,
+                       help="history store path (default: $AGENTLOGS_HISTORY_DB or 2TBPNY)")
 
     # stats
     sub.add_parser("stats", help="Per-vendor counts + indexer health + DB size")
@@ -379,17 +414,45 @@ def cmd_index(args) -> int:
         return 0
 
 
+def _history_ro():
+    """Read-only history connection, or None with a [DEGRADED] line."""
+    from .history import DEFAULT_HISTORY_DB
+    from .sqlro import connect_ro
+
+    if not DEFAULT_HISTORY_DB.exists():
+        print(f"[DEGRADED] history store not found at {DEFAULT_HISTORY_DB} (2TBPNY mounted?); "
+              "only the live 30-day window was read", file=sys.stderr)
+        return None
+    return connect_ro(DEFAULT_HISTORY_DB)
+
+
+def _search_dbs(args) -> list:
+    dbs = [connect(_resolve_db_path(args))]
+    if getattr(args, "all", False):
+        hist = _history_ro()
+        if hist is not None:
+            dbs.append(hist)
+    return dbs
+
+
 def cmd_search(args) -> int:
     from . import search as se
 
-    db = connect(_resolve_db_path(args))
+    dbs = _search_dbs(args)
     try:
         if args.mode == "session":
-            hits = se.search_sessions(
-                db, args.query,
-                vendor=args.vendor, project=args.project,
-                since=args.since, until=args.until, limit=args.limit,
-            )
+            hits, seen = [], set()
+            for db in dbs:  # live first: its copy of a session wins
+                for h in se.search_sessions(
+                    db, args.query,
+                    vendor=args.vendor, project=args.project,
+                    since=args.since, until=args.until, limit=args.limit, raw_fts=args.fts,
+                ):
+                    key = h.session_uuid or (id(db), h.session_pk)
+                    if key not in seen:
+                        seen.add(key)
+                        hits.append(h)
+            hits = hits[: args.limit]
             if args.format == "json":
                 print(json.dumps([asdict(h) for h in hits], indent=2, default=str))
             else:
@@ -410,12 +473,18 @@ def cmd_search(args) -> int:
                 print(f"kind {args.kind!r} is not in the search index; indexed kinds: "
                       f"{', '.join(sorted(SEARCHABLE_KINDS))}", file=sys.stderr)
                 return 2
-            hits = se.search_events(
-                db, args.query,
-                vendor=args.vendor, project=args.project,
-                since=args.since, until=args.until, kind=args.kind,
-                limit=args.limit,
-            )
+            hits, seen = [], set()
+            for db in dbs:
+                for h in se.search_events(
+                    db, args.query,
+                    vendor=args.vendor, project=args.project,
+                    since=args.since, until=args.until, kind=args.kind,
+                    limit=args.limit, raw_fts=args.fts,
+                ):
+                    if h.event_id not in seen:
+                        seen.add(h.event_id)
+                        hits.append(h)
+            hits = sorted(hits, key=lambda h: h.ts or "", reverse=True)[: args.limit]
             if args.format == "json":
                 print(json.dumps([asdict(h) for h in hits], indent=2, default=str))
             else:
@@ -423,8 +492,14 @@ def cmd_search(args) -> int:
                     print(f"[{h.ts or '-'}] {h.vendor}/{h.project_slug or '-'} "
                           f"{h.kind}: {h.snippet}")
         return 0
+    except sqlite3.OperationalError as exc:
+        if args.fts and "fts5" in str(exc).lower():
+            print(f"bad FTS5 query: {exc}", file=sys.stderr)
+            return 2
+        raise
     finally:
-        db.close()
+        for db in dbs:
+            db.close()
 
 
 def cmd_show(args) -> int:
@@ -434,6 +509,16 @@ def cmd_show(args) -> int:
     db = connect(_resolve_db_path(args))
     try:
         row = se.get_session(db, args.session)
+        if not row and not args.db:
+            # past the live window: the history store holds it
+            hist = _history_ro()
+            if hist is not None:
+                row = se.get_session(hist, args.session)
+                if row:
+                    db.close()
+                    db = hist
+                else:
+                    hist.close()
         if not row:
             print(f"session not found: {args.session}", file=sys.stderr)
             return 2
@@ -499,6 +584,90 @@ def cmd_query(args) -> int:
             print(json.dumps([dict(r) for r in rows], indent=2, default=str))
         else:
             _print_table(rows)
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_sql(args) -> int:
+    from . import sqlro
+    from .history import DEFAULT_HISTORY_DB
+
+    path = DEFAULT_HISTORY_DB if args.history else _resolve_db_path(args)
+    if not Path(path).exists():
+        print(f"store not found: {path}", file=sys.stderr)
+        return 2
+    db = sqlro.connect_ro(path)
+    try:
+        try:
+            rows = sqlro.run_sql(db, args.statement, args.limit or None)
+        except sqlite3.Error as exc:
+            print(f"sql error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps([dict(r) for r in rows], indent=2, default=str))
+        else:
+            _print_table(rows)
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_describe(args) -> int:
+    from . import sqlro
+    from .history import DEFAULT_HISTORY_DB
+
+    path = DEFAULT_HISTORY_DB if args.history else _resolve_db_path(args)
+    if not Path(path).exists():
+        print(f"store not found: {path}", file=sys.stderr)
+        return 2
+    db = sqlro.connect_ro(path)
+    try:
+        print(f"store: {path}")
+        print(sqlro.describe(db))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_history(args) -> int:
+    from . import history as hi
+
+    if args.history_cmd == "stats":
+        if not hi.DEFAULT_HISTORY_DB.exists():
+            print(f"history store not found: {hi.DEFAULT_HISTORY_DB}", file=sys.stderr)
+            return 2
+        from .sqlro import connect_ro
+        db = connect_ro(hi.DEFAULT_HISTORY_DB)
+        try:
+            n, lo, top = db.execute("SELECT COUNT(*), MIN(start_ts), MAX(start_ts) FROM sessions").fetchone()
+            size = hi.DEFAULT_HISTORY_DB.stat().st_size / 1e9
+            print(f"{hi.DEFAULT_HISTORY_DB}: {n} sessions, {lo} .. {top}, {size:.2f} GB")
+            return 0
+        finally:
+            db.close()
+    path = Path(args.history_db) if args.history_db else hi.DEFAULT_HISTORY_DB
+    if not path.parent.exists():
+        print(f"FAIL: history volume not mounted: {path.parent}", file=sys.stderr)
+        return 1
+    db = connect(path)
+    try:
+        if args.history_cmd == "merge":
+            for src in args.sources:
+                if src.endswith(".zst"):
+                    print(f"decompress first: {src}", file=sys.stderr)
+                    return 2
+            for src in args.sources:
+                hi.merge_source(db, src, bulk=args.bulk)
+            if args.bulk:
+                hi._log("rebuilding the search index")
+                hi.finish_bulk(db)
+            return 0
+        try:
+            hi.append_live(db, _resolve_db_path(args), args.keep_days)
+        except RuntimeError as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
         return 0
     finally:
         db.close()
@@ -913,6 +1082,9 @@ _COMMANDS = {
     "who": cmd_who,
     "whence": cmd_whence,
     "lifecycle-reindex": cmd_lifecycle_reindex,
+    "sql": cmd_sql,
+    "describe": cmd_describe,
+    "history": cmd_history,
 }
 
 
