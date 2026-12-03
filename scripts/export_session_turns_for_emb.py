@@ -4,6 +4,10 @@
 Each real user/assistant turn is an independently retrievable record. Session-level
 retrieval is recovered by ``metadata.parent_id`` deduplication in emb. This preserves
 late decisions and avoids embedding system/tool noise or truncating a whole session.
+
+Reads the live store and, when 2TBPNY is mounted, the history store (sessions past
+the 30-day live window; agentlogs.history). A session in both is exported once, from
+the live store.
 """
 
 from __future__ import annotations
@@ -12,10 +16,12 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Iterator
 
 from agentlogs.authorship import is_injected_user_text
+from agentlogs.history import DEFAULT_HISTORY_DB as HISTORY_DB
 
 
 DEFAULT_DB = Path.home() / ".claude" / "agentlogs.db"
@@ -39,6 +45,7 @@ def iter_turn_records(
     project: str | None = None,
     min_lines: int = 40,
     limit: int = 0,
+    skip_sessions: set[str] | None = None,
 ) -> Iterator[dict]:
     where = ["s.session_uuid IS NOT NULL", "s.transcript_lines >= ?"]
     params: list[object] = [min_lines]
@@ -69,6 +76,10 @@ def iter_turn_records(
         if operator_only else ""
     )
     for session in con.execute(sql, params):
+        if skip_sessions is not None:
+            if session["session_uuid"] in skip_sessions:
+                continue
+            skip_sessions.add(session["session_uuid"])
         events = con.execute(
             f"""
             SELECT e.event_id, e.seq, e.role, e.vendor_kind, e.text
@@ -128,7 +139,8 @@ def write_jsonl_atomic(path: Path, records: Iterator[dict]) -> tuple[int, int]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--db", type=Path, action="append", default=None,
+                        help="store to read (repeatable; default: live, plus history when present)")
     parser.add_argument("--limit", type=int, default=0, help="0 = all matching sessions")
     parser.add_argument("--min-lines", type=int, default=40)
     parser.add_argument("--vendor")
@@ -137,23 +149,36 @@ def main() -> int:
                         help="every session role and run (default: operator sessions, main runs)")
     args = parser.parse_args()
 
-    con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
-    try:
-        count, sessions = write_jsonl_atomic(
-            args.out,
-            iter_turn_records(
+    dbs = args.db or [DEFAULT_DB] + ([HISTORY_DB] if HISTORY_DB.exists() else [])
+    if not args.db and not HISTORY_DB.exists():
+        print(f"[DEGRADED] history store absent ({HISTORY_DB}); exporting the live window only",
+              file=sys.stderr)
+    cons = []
+    for db in dbs:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        cons.append(con)
+    seen: set[str] = set()
+
+    def records() -> Iterator[dict]:
+        for con in cons:  # live first, so its copy of a session wins
+            yield from iter_turn_records(
                 con,
                 operator_only=not args.include_subagents,
                 vendor=args.vendor,
                 project=args.project,
                 min_lines=args.min_lines,
                 limit=args.limit,
-            ),
-        )
+                skip_sessions=seen,
+            )
+
+    try:
+        count, sessions = write_jsonl_atomic(args.out, records())
     finally:
-        con.close()
-    print(json.dumps({"records": count, "sessions": sessions, "out": str(args.out)}))
+        for con in cons:
+            con.close()
+    print(json.dumps({"records": count, "sessions": sessions, "dbs": [str(d) for d in dbs],
+                      "out": str(args.out)}))
     return 0
 
 

@@ -13,7 +13,10 @@ What the history store keeps
   reassigned; a temp map carries runs over.
 - event text under textcap.cap_history_text: tool output keeps its first and
   last 1 KB. The raw JSONL archive on 2TBPNY keeps the full text.
-- no payload_json, sources, imports or record_refs (indexer bookkeeping).
+- sources (by path) and run_configs: the provenance `agentlogs session-roles`
+  reads to label sessions indexed before session_role existed (2026-09-27),
+  with the raw transcripts on 2TBPNY (--archive-root).
+- no payload_json, imports or record_refs (indexer bookkeeping).
 
 Merges are INSERT OR IGNORE, so they are idempotent and order matters only
 for which copy of a row wins: merge newest source first, so a session's
@@ -41,8 +44,8 @@ DEFAULT_HISTORY_DB = Path(os.environ.get(
 ))
 
 # Columns history never copies (bookkeeping FKs into tables it does not hold).
+# runs.primary_source_id is remapped through sources.path instead.
 _NULLED = {
-    "runs": {"primary_source_id"},
     "events": {"import_id", "record_ref_id", "payload_json"},
     "tool_calls": {"import_id", "start_record_ref_id", "end_record_ref_id"},
 }
@@ -50,6 +53,12 @@ _SESSION_KEYS = (
     "h.session_uuid = s.session_uuid",
     "h.vendor = s.vendor AND h.client = s.client AND h.vendor_session_id = s.vendor_session_id",
     "h.vendor = s.vendor AND h.client = s.client AND h.synthetic_session_key = s.synthetic_session_key",
+)
+# Source columns each key needs (an old snapshot may lack some).
+_KEY_COLUMNS = (
+    {"session_uuid"},
+    {"vendor", "client", "vendor_session_id"},
+    {"vendor", "client", "synthetic_session_key"},
 )
 
 
@@ -120,13 +129,16 @@ def merge_source(
                 f"SELECT {', '.join('s.' + c for c in scols)} FROM src.sessions s "
                 "JOIN temp.picked p ON p.src_pk = s.session_pk"
             )
+            src_cols = set(_cols(db, "src", "sessions"))
+            keys = [k for k, need in zip(_SESSION_KEYS, _KEY_COLUMNS) if need <= src_cols]
             lookup = ", ".join(
-                f"(SELECT h.session_pk FROM main.sessions h WHERE {k})" for k in _SESSION_KEYS
-            )
+                f"(SELECT h.session_pk FROM main.sessions h WHERE {k})" for k in keys
+            ) + ", NULL"
+            uuid = "s.session_uuid" if "session_uuid" in src_cols else "NULL"
             db.execute("DROP TABLE IF EXISTS temp.pkmap")
             db.execute(
                 "CREATE TEMP TABLE pkmap AS SELECT s.session_pk AS src_pk, "
-                f"COALESCE({lookup}) AS hist_pk, s.session_uuid AS uuid "
+                f"COALESCE({lookup}) AS hist_pk, {uuid} AS uuid "
                 "FROM src.sessions s JOIN temp.picked p ON p.src_pk = s.session_pk"
             )
             db.execute("CREATE INDEX temp.pkmap_src ON pkmap(src_pk)")
@@ -134,9 +146,21 @@ def merge_source(
                 str(r[0]) for r in db.execute("SELECT COALESCE(uuid, src_pk) FROM temp.pkmap WHERE hist_pk IS NULL")
             ]
 
+            srccols = [c for c in _common(db, "sources") if c != "source_id"]
+            db.execute(
+                f"INSERT OR IGNORE INTO main.sources ({', '.join(srccols)}) "
+                f"SELECT {', '.join('x.' + c for c in srccols)} FROM src.sources x WHERE x.source_id IN ("
+                "SELECT r.primary_source_id FROM src.runs r JOIN temp.pkmap m ON m.src_pk = r.session_pk)"
+            )
             rcols = _common(db, "runs")
+            remap_source = (
+                "(SELECT h.source_id FROM main.sources h JOIN src.sources x ON x.path = h.path "
+                "WHERE x.source_id = r.primary_source_id)"
+            )
             rsel = [
-                "m.hist_pk" if c == "session_pk" else ("NULL" if c in _NULLED["runs"] else f"r.{c}")
+                "m.hist_pk" if c == "session_pk"
+                else remap_source if c == "primary_source_id"
+                else f"r.{c}"
                 for c in rcols
             ]
             db.execute(
@@ -165,6 +189,13 @@ def merge_source(
                 "FROM src.events e WHERE e.run_id IN (SELECT run_id FROM temp.picked_runs)"
             )
 
+            if "run_configs" in {r[0] for r in db.execute("SELECT name FROM src.sqlite_master WHERE type='table'")}:
+                ccols = _common(db, "run_configs")
+                db.execute(
+                    f"INSERT OR IGNORE INTO main.run_configs ({', '.join(ccols)}) "
+                    f"SELECT {', '.join('x.' + c for c in ccols)} FROM src.run_configs x "
+                    "WHERE x.run_id IN (SELECT run_id FROM temp.picked_runs)"
+                )
             tcols = _common(db, "tool_calls")
             tsel = ["NULL" if c in _NULLED["tool_calls"] else f"t.{c}" for c in tcols]
             db.execute(

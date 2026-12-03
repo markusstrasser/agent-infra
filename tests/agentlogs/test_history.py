@@ -29,13 +29,15 @@ def _store(path: Path, sessions: list[tuple[int, str, str]]) -> Path:
     message, a long tool output and a payload."""
     db = agentlogs.connect(path)
     for pk, uuid, ts in sessions:
+        db.execute("INSERT INTO sources (source_id, vendor, source_kind, path, sha256, discovered_at) "
+                   "VALUES (?, 'claude', 'transcript_jsonl', ?, 'x', '2026-01-01')", (pk + 100, f"/raw/{uuid}.jsonl"))
         db.execute(
             "INSERT INTO sessions (session_pk, vendor, client, vendor_session_id, session_uuid, "
             "start_ts, session_role) VALUES (?, 'claude', 'cc', ?, ?, ?, 'operator')",
             (pk, uuid, uuid, ts),
         )
-        db.execute("INSERT INTO runs (run_id, session_pk, vendor, client) VALUES (?, ?, 'claude', 'cc')",
-                   (f"run-{uuid}", pk))
+        db.execute("INSERT INTO runs (run_id, session_pk, vendor, client, primary_source_id) "
+                   "VALUES (?, ?, 'claude', 'cc', ?)", (f"run-{uuid}", pk, pk + 100))
         for seq, kind, text in ((1, "user_message", f"question about {uuid}word"),
                                 (2, "tool_result", LONG_TOOL)):
             db.execute(
@@ -64,6 +66,9 @@ def test_merge_remaps_pks_caps_tool_output_and_is_idempotent(tmp_path):
     assert (stats.sessions_added, stats.runs_added, stats.events_added, stats.unmapped) == (2, 2, 4, [])
     pk = hist.execute("SELECT session_pk FROM sessions WHERE session_uuid = 'aaa'").fetchone()[0]
     assert hist.execute("SELECT session_pk FROM runs WHERE run_id = 'run-aaa'").fetchone()[0] == pk
+    # the run keeps its raw-transcript path for session-roles, under a remapped source_id
+    assert hist.execute("SELECT s.path FROM runs r JOIN sources s ON s.source_id = r.primary_source_id "
+                        "WHERE r.run_id = 'run-aaa'").fetchone()[0] == "/raw/aaa.jsonl"
     tool = hist.execute("SELECT text FROM events WHERE event_id = 'ev-aaa-2'").fetchone()[0]
     assert len(tool) <= TOOL_CAP_CHARS and SENTINEL in tool and MIDDLE not in tool
     assert hist.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
