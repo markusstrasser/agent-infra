@@ -4,38 +4,33 @@
 worth searching:
 - what the operator and the agents wrote, plus tool names (dispatch.py's
   anti-pattern scan matches "Read"/"WebSearch" on tool_call rows);
-- tool output as stored under the textcap cap (first and last 1 KB), so an
-  old error message stays findable. A legacy row longer than the cap is left
-  out until `agentlogs compact` caps it; then the UPDATE trigger indexes it.
+- tool output in full (migration 014, 2026-12-02: the middle of an output
+  is where a renamed column or a one-off path turns up; the history store
+  caps tool output itself, textcap.cap_history_text).
 Status lines, token usage and injected developer context are not indexed. On
-2026-12-01 the old index covered all 3.3 GB of event text in 1.45 GB.
+2026-12-01 the index over all 3.3 GB of event text took 1.45 GB.
 
 Pointing FTS5 at a view, not at `events` with filtered triggers, keeps
 `'rebuild'` and the content check honest: both read the same predicate the
 triggers use, so a rebuild cannot pull anything else into the index.
 
-Migration 013 creates the same objects. tests/agentlogs/test_fts.py asserts a
+Migration 014 creates the same objects. tests/agentlogs/test_fts.py asserts a
 fresh database and these statements agree.
 """
 from __future__ import annotations
 
 import sqlite3
 
-from .textcap import TOOL_CAP_CHARS, TOOL_OUTPUT_KINDS
-
-FTS_KINDS = ("user_message", "assistant_message", "reasoning", "error", "tool_call")
+FTS_KINDS = ("user_message", "assistant_message", "reasoning", "error", "tool_call",
+             "tool_result")
 TRIGGERS = ("events_ai", "events_ad", "events_au")
-SEARCHABLE_KINDS = frozenset(FTS_KINDS) | TOOL_OUTPUT_KINDS
+SEARCHABLE_KINDS = frozenset(FTS_KINDS)
 
 
 def _indexed(alias: str = "") -> str:
     """The predicate for one events row (alias 'new.'/'old.' in triggers)."""
     kinds = ", ".join(f"'{k}'" for k in FTS_KINDS)
-    tools = ", ".join(f"'{k}'" for k in sorted(TOOL_OUTPUT_KINDS))
-    return (
-        f"({alias}kind IN ({kinds}) OR ({alias}kind IN ({tools}) "
-        f"AND length({alias}text) <= {TOOL_CAP_CHARS}))"
-    )
+    return f"({alias}kind IN ({kinds}))"
 
 
 VIEW_SQL = (

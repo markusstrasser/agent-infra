@@ -1,14 +1,20 @@
 """Single definition of the stored-text caps.
 
-Two policies, one function (cap_event_text) that ingest and the compact
-backfill both call:
+Two functions:
 
-- injected context (below): head 4 KB + tail 3 KB;
-- tool output (kind tool_result, added 2026-12-01): head 1 KB + tail 1 KB.
-  It was 2.4 GB of the 3.3 GB of event text; errors and summaries sit at the
-  start or end of an output, and the raw JSONL keeps the middle. The operator
-  okayed the cap on 2026-12-01 ("tool output is generally not that
-  interesting").
+- cap_event_text, which ingest and the compact backfill both call, caps
+  injected context (below): head 4 KB + tail 3 KB. Tool output is stored
+  verbatim in the live store.
+- cap_history_text, which the history merge (history.py) calls, also caps
+  tool output (kind tool_result) to head 1 KB + tail 1 KB. Sessions past the
+  live window keep their full tool output only in the raw JSONL on 2TBPNY.
+
+Tool output was capped in the live store too on 2026-12-01 (2.4 GB of 3.3 GB
+of event text). The operator lifted that on 2026-12-02: the middle of an old
+tool output is where an agent finds a renamed column or a path it saw once,
+and search over the uncompressed log is what the store is for (hatchery.build
+"The bitter lesson for agent memory", 2026-12-02). The live window holds
+about 2.4 GB more for it.
 
 The rest of this note is about injected context.
 
@@ -80,12 +86,19 @@ def cap_text(text: str | None, head: int = HEAD_CHARS, tail: int = TAIL_CHARS) -
 
 def cap_event_text(kind: str | None, vendor_kind: str | None, role: str | None,
                    text: str | None) -> str | None:
-    """The text agentlogs stores for one event."""
-    if kind in TOOL_OUTPUT_KINDS:
-        return cap_text(text, TOOL_HEAD_CHARS, TOOL_TAIL_CHARS)
+    """The text the live store keeps for one event."""
     if kind in CAPPED_KINDS or vendor_kind in CAPPED_VENDOR_KINDS or role in CAPPED_ROLES:
         return cap_text(text)
     return text
+
+
+def cap_history_text(kind: str | None, vendor_kind: str | None, role: str | None,
+                     text: str | None) -> str | None:
+    """The text the history store keeps for one event: the live policy plus
+    the tool-output cap."""
+    if kind in TOOL_OUTPUT_KINDS:
+        return cap_text(text, TOOL_HEAD_CHARS, TOOL_TAIL_CHARS)
+    return cap_event_text(kind, vendor_kind, role, text)
 
 
 def _sql_set(values: frozenset[str]) -> str:
@@ -95,9 +108,8 @@ def _sql_set(values: frozenset[str]) -> str:
 # Rows cap_event_text would shorten, for the backfill. LENGTH counts
 # characters, as len() does.
 BACKFILL_WHERE = (
-    f"(kind IN ({_sql_set(TOOL_OUTPUT_KINDS)}) AND LENGTH(text) > {TOOL_CAP_CHARS})"
-    f" OR ((kind IN ({_sql_set(CAPPED_KINDS)})"
+    f"(kind IN ({_sql_set(CAPPED_KINDS)})"
     f" OR vendor_kind IN ({_sql_set(CAPPED_VENDOR_KINDS)})"
     f" OR role IN ({_sql_set(CAPPED_ROLES)}))"
-    f" AND kind NOT IN ({_sql_set(TOOL_OUTPUT_KINDS)}) AND LENGTH(text) > {CAP_CHARS})"
+    f" AND kind NOT IN ({_sql_set(TOOL_OUTPUT_KINDS)}) AND LENGTH(text) > {CAP_CHARS}"
 )

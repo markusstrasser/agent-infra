@@ -16,7 +16,7 @@ HEAD = max(version for version, _ in _migration_files())
 
 def test_fresh_db_reaches_head_version(tmp_path: Path) -> None:
     db = agentlogs.connect(tmp_path / "new.db")
-    assert agentlogs.current_version(db) == HEAD == 13
+    assert agentlogs.current_version(db) == HEAD == 14
     db.close()
 
 

@@ -1,4 +1,4 @@
-"""agentlogs compact: NULL payloads and cap stored text over older rows, in
+"""agentlogs compact: NULL payloads and cap injected context over older rows, in
 committed rowid ranges that a rerun resumes, then VACUUM if the disk allows."""
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import agentlogs
 from agentlogs import compact as cp
 from agentlogs import fts
 from agentlogs import prune as pr
-from agentlogs.textcap import TOOL_CAP_CHARS
+from agentlogs.textcap import CAP_CHARS
 
 _LONG = "start " + "middle " * 2_000 + " finish"
 _B64 = "iVBORw0KGgo" + "QUJD" * 3_000
@@ -30,10 +30,10 @@ def _db(tmp_path, n: int = 40):
     db.execute("INSERT INTO runs (run_id, session_pk, vendor, client) VALUES ('r1', 1, 'claude', 'cc')")
     for i in range(n):
         kind, text, payload = [
-            ("tool_result", _LONG, '{"file": {"base64": "%s"}}' % _B64),
+            ("developer_message", _LONG, '{"file": {"base64": "%s"}}' % _B64),
             ("user_message", "hello there", '{"x": 1}'),
             ("token_usage", None, '{"usage": {"input_tokens": 5}}'),
-            ("tool_result", "short", None),
+            ("tool_result", _LONG, None),
         ][i % 4]
         db.execute("INSERT INTO events (event_id, run_id, seq, kind, text, payload_json) "
                    "VALUES (?, 'r1', ?, ?, ?, ?)", (f"e{i}", i, kind, text, payload))
@@ -44,7 +44,7 @@ def _state(db):
     return db.execute("SELECT rowid, text, payload_json FROM events ORDER BY rowid").fetchall()
 
 
-def test_apply_nulls_payloads_caps_tool_output_and_keeps_search_in_sync(tmp_path):
+def test_apply_nulls_payloads_caps_injected_context_and_keeps_search_in_sync(tmp_path):
     db = _db(tmp_path)
     plan = cp.plan_compact(db, chunk_rows=7)
     assert (plan.payload_rows, plan.text_rows) == (30, 10)
@@ -55,11 +55,14 @@ def test_apply_nulls_payloads_caps_tool_output_and_keeps_search_in_sync(tmp_path
     assert (done.payload_rows, done.text_rows) == (plan.payload_rows, plan.text_rows)
     assert (done.payload_bytes, done.text_bytes_saved) == (plan.payload_bytes, plan.text_bytes_saved)
     assert db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
-    texts = [t for (t,) in db.execute("SELECT text FROM events WHERE kind = 'tool_result' AND seq % 4 = 0")]
-    assert all(len(t) <= TOOL_CAP_CHARS and t.startswith("start") and t.endswith("finish") for t in texts)
+    texts = [t for (t,) in db.execute("SELECT text FROM events WHERE kind = 'developer_message'")]
+    assert all(len(t) <= CAP_CHARS and t.startswith("start") and t.endswith("finish") for t in texts)
+    tools = [t for (t,) in db.execute("SELECT text FROM events WHERE kind = 'tool_result'")]
+    assert tools == [_LONG] * 10, "tool output stays verbatim in the live store (2026-12-02)"
     assert db.execute("SELECT text FROM events WHERE seq = 1").fetchone()[0] == "hello there"
     fts.check(db)
-    assert db.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'finish'").fetchone()[0] == 10
+    # developer context is not indexed; the ten verbatim tool outputs are
+    assert db.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'middle'").fetchone()[0] == 10
     assert cp.plan_compact(db).payload_rows == 0 and cp.plan_compact(db).text_rows == 0
 
 
@@ -80,7 +83,7 @@ def test_an_interrupted_run_keeps_finished_ranges_and_a_rerun_completes(tmp_path
     monkeypatch.setattr(cp, "cap_event_text", dies_midway)
     with pytest.raises(KeyboardInterrupt):
         cp.apply_compact(db, chunk_rows=7, log=lambda _m: None)
-    partial = db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NULL AND kind = 'tool_result' AND seq % 4 = 0").fetchone()[0]
+    partial = db.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NULL AND kind = 'developer_message'").fetchone()[0]
     assert 0 < partial < 10, "earlier ranges committed, the interrupted one rolled back"
     fts.check(db)
 

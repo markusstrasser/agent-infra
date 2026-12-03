@@ -1,5 +1,6 @@
 """Stored-text caps: one function (textcap.cap_event_text) for ingest and
-the compact backfill, so a row reads the same whenever it was indexed."""
+the compact backfill, so a row reads the same whenever it was indexed, and
+cap_history_text for the history store, which also caps tool output."""
 from __future__ import annotations
 
 import sys
@@ -13,7 +14,8 @@ from agentlogs import compact as cp
 from agentlogs import fts
 from agentlogs import index as ix
 from agentlogs.textcap import (
-    CAP_CHARS, SENTINEL, TOOL_CAP_CHARS, TOOL_HEAD_CHARS, cap_event_text, cap_text,
+    CAP_CHARS, SENTINEL, TOOL_CAP_CHARS, TOOL_HEAD_CHARS, cap_event_text, cap_history_text,
+    cap_text,
 )
 
 # Single-token markers: FTS5 reads '-' as an operator.
@@ -48,25 +50,29 @@ def test_cap_never_grows_a_row_and_is_idempotent():
     assert cap_text(once) == once and once.count(SENTINEL) == 1
 
 
-def test_capped_tool_output_fits_the_index_predicate():
-    """fts.py indexes tool output only at or under TOOL_CAP_CHARS; a capped row
-    of any size must land there, or it would silently leave the index."""
+def test_history_tool_output_cap_is_bounded_and_idempotent():
     huge = "q" * 50_000_000
-    capped = cap_event_text("tool_result", None, "tool", huge)
+    capped = cap_history_text("tool_result", None, "tool", huge)
     assert len(capped) <= TOOL_CAP_CHARS
-    assert cap_event_text("tool_result", None, "tool", capped) == capped
+    assert cap_history_text("tool_result", None, "tool", capped) == capped
 
 
 def test_a_tool_output_quoting_the_marker_is_still_capped():
     text = f"rg found: {SENTINEL} " + "w " * 5_000
-    assert len(cap_event_text("tool_result", None, "tool", text)) <= TOOL_CAP_CHARS
+    assert len(cap_history_text("tool_result", None, "tool", text)) <= TOOL_CAP_CHARS
 
 
 # ---------------------------------------------------------------- policy
 
 def test_policy_by_kind():
-    out = cap_event_text("tool_result", "tool_result", "tool", BIG)
+    # live store: tool output verbatim (operator, 2026-12-02); history: capped
+    assert cap_event_text("tool_result", "tool_result", "tool", BIG) == BIG
+    out = cap_history_text("tool_result", "tool_result", "tool", BIG)
     assert out.startswith(HEAD_MARK) and out.endswith(TAIL_MARK) and len(out) <= TOOL_CAP_CHARS
+    assert MID_MARK not in out
+    for args in (("user_message", "meta_injected", "user"), ("developer_message", None, "developer"),
+                 ("assistant_message", "message", "assistant")):
+        assert cap_history_text(*args, BIG) == cap_event_text(*args, BIG)
     assert cap_event_text("user_message", "meta_injected", "user", BIG) == cap_text(BIG)
     assert cap_event_text("developer_message", None, "developer", BIG) == cap_text(BIG)
     # authored text is stored verbatim
@@ -146,14 +152,13 @@ def test_ingest_and_backfill_store_identical_rows(tmp_path):
     rows = "SELECT seq, kind, text, payload_json FROM events ORDER BY seq"
     assert ingested.execute(rows).fetchall() == legacy.execute(rows).fetchall()
     stored = dict(ingested.execute("SELECT seq, text FROM events"))
-    assert len(stored[1]) <= TOOL_CAP_CHARS and stored[1].endswith(TAIL_MARK)
-    assert stored[3] == BIG and stored[4] == BIG
+    assert stored[1] == BIG and stored[3] == BIG and stored[4] == BIG
     assert ingested.execute("SELECT COUNT(*) FROM events WHERE payload_json IS NOT NULL").fetchone()[0] == 0
     for db in (ingested, legacy):
         fts.check(db)
         assert db.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?",
                           (TAIL_MARK,)).fetchone()[0] == 4
         assert db.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?",
-                          (MID_MARK,)).fetchone()[0] == 2  # the two verbatim rows
+                          (MID_MARK,)).fetchone()[0] == 3  # tool output + two messages
         db.close()
     assert TOOL_HEAD_CHARS < len(HEAD_MARK) + len(_PAD)

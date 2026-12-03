@@ -1,4 +1,4 @@
-"""events_fts: one definition (fts.py = migration 013), a content check
+"""events_fts: one definition (fts.py = migration 014), a content check
 that fails on a real desync, and triggers that keep the index equal to its
 view through every write the store does (2026-12-01)."""
 from __future__ import annotations
@@ -78,15 +78,17 @@ def test_check_fails_on_a_planted_desync(db):
     fts.check(db)
 
 
-def test_index_holds_searchable_kinds_and_capped_tool_output_only(db):
+def test_index_holds_searchable_kinds_and_full_tool_output(db):
     _event(db, 1, "user_message", "operatorword")
     _event(db, 2, "tool_call", "Read")
     _event(db, 3, "tool_result", "shortoutput ok")
-    _event(db, 4, "tool_result", "longoutput " + "x " * TOOL_CAP_CHARS)  # legacy, uncapped
+    # the article's case: a renamed column deep inside a long schema dump
+    _event(db, 4, "tool_result", "x " * TOOL_CAP_CHARS + " prcvtwo " + "x " * TOOL_CAP_CHARS)
     _event(db, 5, "status_update", "spinnerword")
     _event(db, 6, "developer_message", "injectedword")
     assert (_hits(db, "operatorword"), _hits(db, "Read"), _hits(db, "shortoutput")) == (1, 1, 1)
-    assert (_hits(db, "longoutput"), _hits(db, "spinnerword"), _hits(db, "injectedword")) == (0, 0, 0)
+    assert _hits(db, "prcvtwo") == 1, "the middle of a long tool output is searchable"
+    assert (_hits(db, "spinnerword"), _hits(db, "injectedword")) == (0, 0)
     fts.check(db)
 
 
@@ -100,9 +102,9 @@ def test_triggers_follow_kind_text_and_cap_changes(db):
     fts.check(db)
 
     long_id = _event(db, 2, "tool_result", "headword " + "y " * TOOL_CAP_CHARS + " tailword")
-    assert _hits(db, "headword") == 0
-    db.execute("UPDATE events SET text = 'headword … tailword' WHERE rowid = ?", (long_id,))  # what compact does
     assert (_hits(db, "headword"), _hits(db, "tailword")) == (1, 1)
+    db.execute("UPDATE events SET text = 'headword only' WHERE rowid = ?", (long_id,))
+    assert (_hits(db, "headword"), _hits(db, "tailword")) == (1, 0)
     fts.check(db)
 
     _event(db, 3, "user_message", None)
@@ -145,7 +147,7 @@ def test_prune_heavy_path_restores_the_canonical_triggers(db, monkeypatch):
     fts.check(db)
 
 
-def test_migration_013_on_a_populated_v12_store(tmp_path):
+def test_migrations_013_and_014_on_a_populated_v12_store(tmp_path):
     path = tmp_path / "v12.db"
     db = sqlite3.connect(path, isolation_level=None)
     for version, filename in _migration_files():
@@ -164,9 +166,9 @@ def test_migration_013_on_a_populated_v12_store(tmp_path):
 
     apply_migrations(db)
 
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 14
     assert (_hits(db, "operatorword"), _hits(db, "smalloutput"), _hits(db, "unindexedword")) == (1, 1, 1)
-    assert (_hits(db, "bigoutput"), _hits(db, "spinnerword")) == (0, 0)
+    assert (_hits(db, "bigoutput"), _hits(db, "spinnerword")) == (1, 0)
     fts.check(db)
     assert apply_migrations(db) == []
     db.close()
