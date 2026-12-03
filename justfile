@@ -285,6 +285,14 @@ prior-context-stats *args:
 observe-context project='agent-infra' sessions='5' *args:
     uv run python3 scripts/observe_prepare_context.py --project {{project}} --sessions {{sessions}} {{args}}
 
+# Exports operator turns from the live store plus history (2TBPNY, when mounted);
+# emb's cache re-embeds only new turns. doctor warns when the index is >14 days
+# old (it sat unrebuilt Jul..Dec 2026). Search: scripts/prior-context-index search
+# Rebuild the turn-level semantic index over past sessions
+[group('sessions')]
+prior-context-rebuild *args:
+    scripts/prior-context-index build {{args}}
+
 # Runs in emb's env so agent-infra never inherits torch (blindspot_miner.py header);
 # pulse-tick runs the same miner daily — this is the manual on-demand path.
 # Loop-miss miner (emb-contrastive over recent sessions) → .claude/blindspot-digest.md.

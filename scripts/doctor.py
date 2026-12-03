@@ -806,6 +806,26 @@ def check_agentlogs_archive_recency(
     return [c.ok(msg)]
 
 
+def check_prior_context_index_age(
+    index: Path = Path.home() / ".cache" / "agent-infra" / "prior-context" / "index",
+) -> list[Check]:
+    """Age of the turn-level embedding index (scripts/prior-context-index).
+    Built 2026-07-17 and never rebuilt until 2026-12-02: nothing reported it."""
+    c = Check("prior-context-index-age", "global")
+    hint = "run `just prior-context-rebuild` (reads history on 2TBPNY when mounted)"
+    current = index / "current.json"
+    if not current.exists():
+        return [c.warn(f"no prior-context index at {index} — {hint}")]
+    try:
+        gen = json.loads(current.read_text())["generation_id"].split(".")[0]
+        built = datetime.strptime(gen, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+    except (ValueError, KeyError) as exc:
+        return [c.warn(f"unreadable {current}: {exc}")]
+    age = (datetime.now(timezone.utc) - built).total_seconds() / 86400
+    msg = f"prior-context index built {age:.1f}d ago"
+    return [c.warn(f"{msg} — {hint}")] if age > 14 else [c.ok(msg)]
+
+
 def check_agentlogs_ingest_lag() -> list[Check]:
     """Is agentlogs actually INGESTING? The archive-recency check above is about
     retention safety (cadence vs the 30d prune) and says nothing about this.
@@ -1533,6 +1553,7 @@ def run_all_checks(project_filter: str | None = None) -> list[Check]:
         all_checks.extend(check_stale_agents())
         all_checks.extend(check_telemetry_freshness())
         all_checks.extend(check_agentlogs_ingest_lag())
+        all_checks.extend(check_prior_context_index_age())
         all_checks.extend(check_agentlogs_session_roles())
         all_checks.extend(check_metered_spend())
         all_checks.extend(check_secret_env_scope())
