@@ -9,6 +9,14 @@ the internal disk, merged in bulk mode (search-index triggers off), then
 deleted; the index is rebuilt once at the end. Idempotent: a rerun adds
 nothing already merged.
 
+The store is built in the staging directory and copied to 2TBPNY once at
+the end. The first build (2026-12-02) wrote straight to 2TBPNY: random
+B-tree inserts over USB to a 99%-full SSD ran at ~1,400 small writes/s and
+~30 MB/s, and six snapshots plus the index took 2.5 hours. A sequential
+copy of the finished file is minutes. (The archive recipe stages its
+snapshot on the internal disk for the same reason.) Then run
+`agentlogs --db <history> session-roles --yes --archive-root <archive>`.
+
   uv run python3 scripts/build_agentlogs_history.py --stage DIR [--dry-run]
 """
 from __future__ import annotations
@@ -39,13 +47,13 @@ DEFAULT_SNAPSHOTS = (
 )
 
 
+# Upper bound on decompressed size. `zstd -l` reads the whole file over USB
+# (~2 min per snapshot); the series' ratios run 2.8-4.8x (2026-12-02).
+MAX_RATIO = 5
+
+
 def _content_size(zst: Path) -> int:
-    out = subprocess.run(["zstd", "-lv", str(zst)], capture_output=True, text=True, check=True).stdout
-    for line in out.splitlines():
-        if line.strip().startswith("Decompressed Size:"):
-            # "Decompressed Size: 8.30 GiB (8912896000 B)"
-            return int(line.split("(")[1].split()[0])
-    raise RuntimeError(f"no content size in zstd -lv for {zst}")
+    return zst.stat().st_size * MAX_RATIO
 
 
 def main() -> int:
@@ -53,23 +61,27 @@ def main() -> int:
     ap.add_argument("--stage", required=True, type=Path, help="internal-disk staging dir")
     ap.add_argument("--history-db", type=Path, default=hi.DEFAULT_HISTORY_DB)
     ap.add_argument("--snapshots", nargs="*", default=list(DEFAULT_SNAPSHOTS))
+    ap.add_argument("--archive", type=Path, default=ARCHIVE)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
     a.stage.mkdir(parents=True, exist_ok=True)
-    db = None if a.dry_run else agentlogs.connect(a.history_db)
+    local = a.stage / "history.db"
+    if not a.dry_run and a.history_db.exists() and not local.exists():
+        existing = agentlogs.connect(a.history_db)
+        existing.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # the main file alone is complete
+        existing.close()
+        print(f"copying existing {a.history_db} to {local}")
+        shutil.copy2(a.history_db, local)
+    db = None if a.dry_run else agentlogs.connect(local)
     for i, name in enumerate(a.snapshots, 1):
-        zst = ARCHIVE / name
+        zst = a.archive / name
         size = _content_size(zst)
         free = shutil.disk_usage(a.stage).free
         print(f"[{i}/{len(a.snapshots)}] {name}: {size / 2**30:.1f} GiB, stage free {free / 2**30:.1f} GiB")
         if free < size * 1.5:
             print(f"FAIL: dest={a.stage} free={free / 2**30:.1f} GiB need={size * 1.5 / 2**30:.1f} GiB",
                   file=sys.stderr)
-            return 1
-        hist_free = shutil.disk_usage(a.history_db.parent).free
-        if hist_free < 10 * 2**30:
-            print(f"FAIL: history volume free {hist_free / 2**30:.1f} GiB < 10 GiB", file=sys.stderr)
             return 1
         if a.dry_run:
             continue
@@ -79,13 +91,27 @@ def main() -> int:
             hi.merge_source(db, staged, bulk=True)
         finally:
             staged.unlink(missing_ok=True)
-        print(f"  history.db now {a.history_db.stat().st_size / 2**30:.1f} GiB")
+        print(f"  history.db now {local.stat().st_size / 2**30:.1f} GiB")
     if db is not None:
         print("rebuilding the search index")
         hi.finish_bulk(db)
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         n, lo, top = db.execute("SELECT COUNT(*), MIN(start_ts), MAX(start_ts) FROM sessions").fetchone()
-        print(f"✓ history.db: {n} sessions, {lo} .. {top}, {a.history_db.stat().st_size / 2**30:.1f} GiB")
         db.close()
+        size = local.stat().st_size
+        free = shutil.disk_usage(a.history_db.parent).free
+        if free < size * 1.1:
+            print(f"FAIL: dest={a.history_db.parent} free={free / 2**30:.1f} GiB need={size * 1.1 / 2**30:.1f} GiB; "
+                  f"built store left at {local}", file=sys.stderr)
+            return 1
+        tmp = a.history_db.with_name(a.history_db.name + ".tmp")
+        print(f"copying {local} -> {a.history_db}")
+        shutil.copy2(local, tmp)
+        os.replace(tmp, a.history_db)
+        for suffix in ("-wal", "-shm"):
+            Path(str(a.history_db) + suffix).unlink(missing_ok=True)
+        local.unlink()
+        print(f"✓ history.db: {n} sessions, {lo} .. {top}, {size / 2**30:.1f} GiB")
     return 0
 
 
