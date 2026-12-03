@@ -1066,6 +1066,11 @@ def all_patches_on_main(repo: Path, branch: str, *, base: str | None = None) -> 
     return bool(ahead) and ahead <= equivalent
 
 
+# uv caches a lane writes inside its own tree: .uv-cache (uv run from the tree root) and
+# .lane-agy-uv-cache (skills/bin/lane-agy points UV_CACHE_DIR there, inside the agy sandbox).
+# Each holds uv's empty regular sdists-v9/.git marker.
+UV_CACHE_DIRS: tuple[str, ...] = (".uv-cache", ".lane-agy-uv-cache")
+
 DERIVED_CACHE_ALLOWLIST: tuple[str, ...] = (
     ".claude/cache",
     ".venv",
@@ -1074,7 +1079,7 @@ DERIVED_CACHE_ALLOWLIST: tuple[str, ...] = (
     ".ruff_cache",
     ".mypy_cache",
     "node_modules",
-    ".uv-cache",
+    *UV_CACHE_DIRS,
 )
 
 
@@ -2178,7 +2183,9 @@ def _worktree_state_hold(
                 relative = Path(directory).relative_to(wt)
                 marker = (Path(directory) / ".git").lstat()
                 if not (
-                    relative.parts == (".uv-cache", "sdists-v9")
+                    len(relative.parts) == 2
+                    and relative.parts[0] in UV_CACHE_DIRS
+                    and relative.parts[1] == "sdists-v9"
                     and stat.S_ISREG(marker.st_mode)
                     and marker.st_size == 0
                 ) and not any(Path(directory).is_relative_to(c) for c in derived):
@@ -2840,7 +2847,7 @@ ARCHIVE_ROOT = Path.home() / ".local" / "share" / "worktree-archives"
 COMMON_RR_CACHE = ".git/common-rr-cache"  # manifest key prefix of <common>/rr-cache
 QUARANTINE_SETTLE_SECONDS = 1.0
 MAX_ARCHIVED_CACHE_BYTES = 20 * 1024 * 1024
-CACHE_DIRS: tuple[str, ...] = (".venv", ".uv-cache", "node_modules")
+CACHE_DIRS: tuple[str, ...] = (".venv", *UV_CACHE_DIRS, "node_modules")
 # Rederivable, git-ignored caches a lane builds inside its own tree: `uv run` from the tree
 # root syncs a ~735 MB .venv, and the genomics pre-commit materializes the staged index
 # read-only under .claude/cache/index-trees (~430 MB). Across 27 lane trees these, plus 7 GB
@@ -2853,7 +2860,7 @@ CACHE_DIRS: tuple[str, ...] = (".venv", ".uv-cache", "node_modules")
 # stripped none of it.
 STRIP_DIRS: tuple[str, ...] = (
     ".venv",
-    ".uv-cache",
+    *UV_CACHE_DIRS,
     ".claude/cache/index-trees",
     ".claude/cache/source-epochs",
     "target",

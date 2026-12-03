@@ -262,17 +262,18 @@ def test_explicit_archive_leaves_unreadable_peer_index_untouched(repo: Path) -> 
     assert peer_index.read_bytes() == b"unreadable peer index, preserve exactly"
 
 
+@pytest.mark.parametrize("cache", [".uv-cache", ".lane-agy-uv-cache"])
 def test_empty_uv_sdist_marker_is_preserved_without_claiming_nested_git(
-    repo: Path,
+    repo: Path, cache: str
 ) -> None:
     wt = lane(repo)
-    marker = wt / ".uv-cache/sdists-v9/.git"
+    marker = wt / cache / "sdists-v9/.git"
     marker.parent.mkdir(parents=True)
     marker.write_bytes(b"")
     result = worktree_gc.archive_worktree(row(repo, wt))
     assert result.ok, result.reason
     with tarfile.open(result.dir / "ignored.tgz", "r:gz") as archive:
-        assert archive.extractfile(".uv-cache/sdists-v9/.git").read() == b""
+        assert archive.extractfile(f"{cache}/sdists-v9/.git").read() == b""
 
 
 def test_session_uuid_marker_requires_archive_and_is_preserved(repo: Path) -> None:
@@ -315,12 +316,13 @@ def test_session_marker_with_unknown_content_remains_unproven(
     assert marker.exists()
 
 
+@pytest.mark.parametrize("cache", [".uv-cache", ".lane-agy-uv-cache"])
 @pytest.mark.parametrize("kind", ["nonempty", "directory", "symlink"])
 def test_uv_sdist_git_state_other_than_empty_regular_marker_holds(
-    repo: Path, kind: str
+    repo: Path, kind: str, cache: str
 ) -> None:
     wt = lane(repo)
-    marker = wt / ".uv-cache/sdists-v9/.git"
+    marker = wt / cache / "sdists-v9/.git"
     marker.parent.mkdir(parents=True)
     if kind == "directory":
         marker.mkdir()
