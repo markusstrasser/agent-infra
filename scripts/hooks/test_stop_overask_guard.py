@@ -61,6 +61,8 @@ def test_negative_controls_genuine_gates_and_choices():
         "Want me to clear any of the safe RAM leaks above (like WiFiAgent, Finder, Mullvad)?",
         # Canceling running task
         "Want to test this split and should I cancel task-888?",
+        # Proposing new shared infra / next wave / daemon (architecture approval, not trivial fix)
+        "Want me to build both Wave-2 pieces now (starting with the `$0` telemetry alarm, then the detached cross-lab `side-watch` watcher)?",
     ]
     for txt in negatives:
         ok, sent = mod.evaluate_assistant_text(txt)

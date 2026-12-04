@@ -69,6 +69,7 @@ _GATE_EXCLUSION_RE = re.compile(
     r"volume\s+gc|garbage\s+collect|overwrite|force[- ]push|offload|2TBPNY|"
     r"global\s+hook|settings\.json|hooks\.json|config\.toml|3\+\s+projects|"
     r"SKILL\.md|Projects/skills/|"
+    r"side-?watch|daemon|new\s+hook|wave[- ]?\d+|phase[- ]?\d+|"
     r"push\s+to\s+(?:github|origin|remote)|publish|ship\s+to|deploy\s+to\s+prod|"
     r"email|send\s+to\s+reviewers|outward|external\s+contact|"
     r"buy|purchase|order\s+it|cancel\b|"
