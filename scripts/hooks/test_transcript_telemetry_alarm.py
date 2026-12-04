@@ -1,0 +1,190 @@
+"""Tests for transcript-telemetry-alarm.py (slow tools, flaky outputs, grind bursts, incremental cursor)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+HOOK = Path(__file__).resolve().parent / "transcript-telemetry-alarm.py"
+
+
+def _load_mod():
+    spec = importlib.util.spec_from_file_location("transcript_telemetry_alarm", HOOK)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _append(path: Path, obj: dict) -> None:
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+
+def test_slow_local_harness_bg_task_triggers_once_and_excludes_llmx(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "transcript.jsonl"
+    now = 1_800_000_000.0
+
+    # Intentional long llmx run (400s) -> must NOT alarm
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:00Z",
+        "content": "Tool is running as a background task with task id: s1/task-1 Task Description: llmx chat -m gpt-6.2-astra 'audit repo'",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:06:40Z",
+        "content": '[Message] timestamp=2026-12-03T10:06:40Z sender=s1/task-1 content=Task id "s1/task-1" finished with result:\nCommand exited with code 0.',
+    })
+    assert mod.handle_payload({"conversationId": "s1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+
+    # Slow local pytest (240s >= 180s) -> MUST alarm
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:10:00Z",
+        "content": "Tool is running as a background task with task id: s1/task-2 Task Description: uv run pytest -q tools/",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:14:00Z",
+        "content": '[Message] timestamp=2026-12-03T10:14:00Z sender=s1/task-2 content=Task id "s1/task-2" finished with result:\nCommand exited with code 0.',
+    })
+    out = mod.handle_payload({"conversationId": "s1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now)
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "HARNESS SPEED ALARM (pytest, 4.0 min" in msg
+
+    # Re-reading same file with no new lines -> silent (incremental cursor)
+    assert mod.handle_payload({"conversationId": "s1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 5) == {}
+
+
+def test_slow_repeat_120s_triggers_on_second_run(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "transcript.jsonl"
+    now = 1_800_000_000.0
+
+    # First 130s cargo run -> below 180s once-threshold, stays quiet
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:00Z",
+        "content": "Tool is running as a background task with task id: s2/task-1 Task Description: cargo test --workspace",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:02:10Z",
+        "content": '[Message] timestamp=2026-12-03T10:02:10Z sender=s2/task-1 content=Task id "s2/task-1" finished with result:\nCommand exited with code 0.',
+    })
+    assert mod.handle_payload({"conversationId": "s2", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+
+    # Second 130s cargo run -> triggers repeat alarm
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:05:00Z",
+        "content": "Tool is running as a background task with task id: s2/task-2 Task Description: cargo test --workspace",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:07:10Z",
+        "content": '[Message] timestamp=2026-12-03T10:07:10Z sender=s2/task-2 content=Task id "s2/task-2" finished with result:\nCommand exited with code 0.',
+    })
+    out = mod.handle_payload({"conversationId": "s2", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 300)
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "HARNESS SPEED ALARM (cargo, 2.2 min, count=2)" in msg
+
+
+def test_flaky_alarm_fires_on_real_run_and_skips_rg_source_views(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "transcript.jsonl"
+    now = 1_800_000_000.0
+
+    # Reading source file mentioning 'did not reproduce' via rg -> must NOT alarm
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-03T10:00:00Z",
+        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg 'did not reproduce' scripts/foo.py"}}],
+    })
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:01Z",
+        "content": "Command exited with code 0.\nscripts/foo.py:12: did not reproduce",
+    })
+    assert mod.handle_payload({"conversationId": "s3", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+
+    # Real ratchet run printing 'batch requeued' -> MUST alarm once
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-03T10:01:00Z",
+        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "uv run python3 tools/ratchet/ratchet.py land"}}],
+    })
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:01:05Z",
+        "content": "Command exited with code 1.\n[DEGRADED] workspace failure did not reproduce; batch requeued",
+    })
+    out = mod.handle_payload({"conversationId": "s3", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 60)
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "HARNESS DEFECT ALARM" in msg
+    assert "batch requeued" in msg
+
+    # Self-echo line from an earlier alarm must never re-fire
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:02:00Z",
+        "content": 'Command exited with code 0.\nHARNESS DEFECT ALARM: "batch requeued"',
+    })
+    assert mod.handle_payload({"conversationId": "s3", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 120) == {}
+
+
+def test_error_streak_and_grind_burst_alarms_and_resets(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "transcript.jsonl"
+    now = 1_800_000_000.0
+
+    # 3 consecutive failures -> triggers ZOOM-OUT ALARM
+    for i in range(3):
+        _append(tr, {
+            "type": "GENERIC",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "content": "Command exited with code 1.\nerror",
+        })
+    out = mod.handle_payload({"conversationId": "s4", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now)
+    assert "3 consecutive command failures" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # 25 tool calls without commit -> triggers grind alarm
+    for i in range(25):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-03T10:05:00Z",
+            "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/f{i}.py"}}],
+        })
+    out2 = mod.handle_payload({"conversationId": "s4", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 300)
+    assert "25 tool calls without a commit" in out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_claude_dialect_slow_bash_alarm(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "claude.jsonl"
+    now = 1_800_000_000.0
+
+    _append(tr, {
+        "type": "assistant",
+        "timestamp": "2026-12-03T10:00:00Z",
+        "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "uv run pytest -q tests/"}}]},
+    })
+    _append(tr, {
+        "type": "user",
+        "timestamp": "2026-12-03T10:04:00Z",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "10 passed"}]},
+    })
+    out = mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "c1", "transcript_path": str(tr), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now,
+    )
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "HARNESS SPEED ALARM (pytest, 4.0 min" in ctx
