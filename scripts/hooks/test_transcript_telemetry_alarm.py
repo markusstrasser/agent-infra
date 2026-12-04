@@ -9,6 +9,8 @@ HOOK = Path(__file__).resolve().parent / "transcript-telemetry-alarm.py"
 
 
 def _load_mod():
+    import os
+    os.environ["TRANSCRIPT_TELEMETRY_NO_WATCH"] = "1"
     spec = importlib.util.spec_from_file_location("transcript_telemetry_alarm", HOOK)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -188,3 +190,30 @@ def test_claude_dialect_slow_bash_alarm(monkeypatch, tmp_path: Path):
     )
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert "HARNESS SPEED ALARM (pytest, 4.0 min" in ctx
+
+
+def test_mid_session_attach_suppresses_stale_history_alarms(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "large.jsonl"
+    now = 1_800_000_000.0
+    # Write >16KB of prior history containing 30 tool calls before hook first attaches
+    for i in range(30):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-03T09:00:00Z",
+            "content": "x" * 700,
+            "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/f{i}.py"}}],
+        })
+    assert tr.stat().st_size > 16_384
+    # First attach must seed offset silently and NOT alarm on stale pre-attach history
+    assert mod.handle_payload({"conversationId": "mid1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+    # Subsequent fresh 3-error streak after attach MUST alarm
+    for i in range(3):
+        _append(tr, {
+            "type": "GENERIC",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "content": "Command exited with code 1.\nfail",
+        })
+    out = mod.handle_payload({"conversationId": "mid1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 10)
+    assert "3 consecutive command failures" in out["injectSteps"][0]["systemMessage"]["systemMessage"]

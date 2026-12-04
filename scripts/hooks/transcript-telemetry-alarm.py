@@ -435,9 +435,14 @@ def handle_payload(
     sid8 = sid[:8]
     state = _load_state(sid8)
 
-    objs, new_offset = _read_new_lines(transcript, int(state.get("offset", -1)))
-    if new_offset != state.get("offset"):
+    prev_offset = int(state.get("offset", -1))
+    objs, new_offset = _read_new_lines(transcript, prev_offset)
+    if new_offset != prev_offset:
         state["offset"] = new_offset
+
+    # First attach mid-session (large existing file): seed bg_starts/offset silently so we
+    # never fire stale alarms for work that happened before the hook was attached.
+    is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
 
     alarms: list[str] = []
     for o in objs:
@@ -446,9 +451,34 @@ def handle_payload(
         elif o.get("type") in ("assistant", "user"):
             _process_claude_event(o, state, now_ts, alarms)
 
+    if is_mid_session_attach:
+        alarms.clear()
+        state["tool_burst"] = 0
+        state["err_streak"] = 0
+
     _save_state(sid8, state)
     if not alarms:
         return {}
+
+    # When a real friction alarm fires in agy, also trigger the detached cross-lab
+    # side-watch (Policy C friction trigger, cooldown-gated, fail-open).
+    if dialect == "agy" and not os.environ.get("TRANSCRIPT_TELEMETRY_NO_WATCH"):
+        try:
+            sw = Path(__file__).resolve().parent / "agy-side-watch.py"
+            if sw.is_file():
+                import importlib.util as _ilu
+                spec = _ilu.spec_from_file_location("agy_side_watch", sw)
+                if spec and spec.loader:
+                    sw_mod = _ilu.module_from_spec(spec)
+                    spec.loader.exec_module(sw_mod)
+                    sw_mod.maybe_spawn_friction(
+                        sid8=sid8,
+                        cwd=cwd,
+                        transcript_path=str(transcript),
+                        reason="friction",
+                    )
+        except Exception:  # noqa: BLE001, S110 — never let watcher spawn break telemetry alarm
+            pass
 
     # Cap to 2 distinct alarms per step so injections stay concise.
     body = "\n".join(alarms[:2])
