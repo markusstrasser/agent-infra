@@ -172,14 +172,15 @@ PROVIDERS = {
     },
     "openai": {
         # --subscription = codex-cli ($0); bare -p openai billed the metered API.
-        "model_flag": "--subscription -m gpt-6.2-astra",
+        # --lean: the code is inlined, so the reviewer needs none of Codex's tools or context.
+        "model_flag": "--subscription --lean -m gpt-6.2-astra",
         # Astra low: operator-chosen scout tier when Composer retired (2026-10-07).
         "extra": "--reasoning-effort low --timeout 180",
         "name": "gpt",
     },
     "sol": {
         # Fallback when Astra's Codex plan limit binds (llmx exit 6); not in --both/--all-providers.
-        "model_flag": "--subscription -m gpt-6.2-sol",
+        "model_flag": "--subscription --lean -m gpt-6.2-sol",
         "extra": "--reasoning-effort high --timeout 300",
         "name": "sol",
     },
@@ -386,8 +387,8 @@ def dispatch_review(code_context: str, focus: str, provider_cfg: dict, batch_lab
 
     focus_prompt = FOCUS_PROMPTS[focus]
 
-    prompt = f"""<system>
-You are a code reviewer. Be concrete and specific. Use the exact file paths shown in ### headers.
+    # Fixed per focus, so it goes in -s: one cacheable prefix across a run's batches.
+    system = f"""You are a code reviewer. Be concrete and specific. Use the exact file paths shown in ### headers.
 Output ONLY findings, one per line, in this exact format:
 FILEPATH:LINE SEVERITY CATEGORY description
 
@@ -397,17 +398,15 @@ CATEGORY: {focus}
 
 If no issues found, output exactly: NO_ISSUES
 
-Do not output explanations, headers, or markdown formatting. Just the findings, one per line.
-</system>
+Do not output explanations, headers, or markdown formatting. Just the findings, one per line."""
 
-Review the following code files. Focus: {focus_prompt}
+    prompt = f"""Review the following code files. Focus: {focus_prompt}
 
 {code_context}"""
 
-    # Build command — omit -s to stay on CLI transport
     model_parts = provider_cfg["model_flag"].split()
     extra_parts = provider_cfg["extra"].split()
-    cmd = ["llmx", "chat"] + model_parts + extra_parts + [prompt]
+    cmd = ["llmx", "chat"] + model_parts + extra_parts + ["-s", system, prompt]
     review_env = os.environ.copy()
 
     for attempt in range(2):  # try once, retry once on rate limit

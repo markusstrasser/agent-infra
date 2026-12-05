@@ -80,6 +80,27 @@ def test_dispatch_returns_nonempty_reviewer_verdict(monkeypatch: pytest.MonkeyPa
     assert scout.dispatch_review("code", "patterns", PROVIDER, "test:batch-1") == "NO_ISSUES"
 
 
+def test_codex_dispatch_is_lean_with_instructions_in_system(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The code is inlined, so Codex reviewers run --lean; without -s lean would swap
+    the reviewer instructions for llmx's generic default system prompt."""
+    seen: list[list[str]] = []
+
+    def run(cmd, **_kwargs):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "NO_ISSUES\n", "")
+
+    monkeypatch.setattr(scout.subprocess, "run", run)
+    for name in ("openai", "sol"):
+        scout.dispatch_review("CODE", "patterns", scout.PROVIDERS[name], f"{name}:b1")
+    for cmd in seen:
+        assert "--lean" in cmd and "--subscription" in cmd
+        system = cmd[cmd.index("-s") + 1]
+        assert "FILEPATH:LINE SEVERITY CATEGORY" in system and "CODE" not in system
+        assert cmd[-1].endswith("CODE") and "NO_ISSUES" not in cmd[-1]
+
+
 @pytest.mark.parametrize(
     ("returncode", "stdout", "stderr", "match"),
     [
