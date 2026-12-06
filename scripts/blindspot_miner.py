@@ -134,7 +134,7 @@ def _normalize_agentlogs_project(project_slug: str | None, project_root: str | N
 def _gather_agentlogs_candidates(
     days: int,
     *,
-    vendors: tuple[str, ...] = ("agy",),
+    vendors: tuple[str, ...] = ("agy", "codex"),
     db_path: Path | None = None,
 ) -> list[dict]:
     path = db_path if db_path is not None else AGENTLOGS_DB
@@ -220,7 +220,7 @@ def gather_candidates(days: int, *, db_path: Path | None = None) -> list[dict]:
                     })
         except OSError:
             continue
-    cands.extend(_gather_agentlogs_candidates(days, vendors=("agy",), db_path=db_path))
+    cands.extend(_gather_agentlogs_candidates(days, vendors=("agy", "codex"), db_path=db_path))
     return cands
 
 
