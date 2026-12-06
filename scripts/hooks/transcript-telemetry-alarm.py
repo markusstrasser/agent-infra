@@ -35,6 +35,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+_HOOK_DIR = Path(__file__).resolve().parent
+if str(_HOOK_DIR) not in sys.path:
+    sys.path.insert(0, str(_HOOK_DIR))
+
+from cli_breaker_lib import (
+    CLI_HELP_HINTS,
+    extract_tracked_cli,
+    is_benign_git_predicate,
+    is_cli_help_cmd,
+    unquote_json_str,
+)
+
 SLOW_ONCE_S = 180.0
 SLOW_REPEAT_S = 120.0
 SLOW_COOLDOWN_S = 45 * 60.0
@@ -273,18 +285,30 @@ def _maybe_flaky_alarm(cmd: str, output: str, state: dict[str, Any], alarms: lis
             return
 
 
-def _record_exit_code(code: int, state: dict[str, Any], now_ts: float, alarms: list[str]) -> None:
+def _record_exit_code(
+    code: int, state: dict[str, Any], now_ts: float, alarms: list[str], *, cmd: str = ""
+) -> None:
     if code == 0:
         state["err_streak"] = 0
+        return
+    if cmd and is_benign_git_predicate(cmd, code):
+        return
+    cli = extract_tracked_cli(cmd) if cmd else None
+    if cli and is_cli_help_cmd(cmd, cli):
         return
     state["err_streak"] = int(state.get("err_streak") or 0) + 1
     last_err = float(state.get("err_last_alarm") or 0.0)
     if state["err_streak"] >= ERR_STREAK_THRESHOLD and (now_ts - last_err >= ERR_COOLDOWN_S):
         state["err_last_alarm"] = now_ts
+        cli_hint = (
+            f" PreToolUse circuit breaker will block the next '{cli}' call until `{CLI_HELP_HINTS[cli]}` is run."
+            if cli and cli in CLI_HELP_HINTS
+            else ""
+        )
         alarms.append(
             f"ZOOM-OUT ALARM ({state['err_streak']} consecutive command failures): stop retrying "
             "the same path. Check the error root cause, positive-control ceiling, and whether a "
-            "tooling/environment fix is needed before another attempt."
+            f"tooling/environment fix is needed before another attempt.{cli_hint}"
         )
 
 
@@ -321,7 +345,7 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
                 if isinstance(tc, dict) and tc.get("name") == "run_command":
                     args = tc.get("args")
                     if isinstance(args, dict):
-                        cmd = str(args.get("CommandLine") or args.get("toolSummary") or "")
+                        cmd = unquote_json_str(args.get("CommandLine") or args.get("toolSummary") or "")
                         state["last_cmd"] = cmd
                         if _COMMIT_CMD_RE.search(cmd):
                             state["tool_burst"] = 0
@@ -336,11 +360,11 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
                 desc = (raw_desc.splitlines() or [""])[0].strip() or str(state.get("last_cmd") or "")
                 state["bg_starts"][tid] = [ts, desc]
             return
-        m_exit = _EXIT_CODE_RE.search(c[:350])
+        m_exit = _EXIT_CODE_RE.search(c[:800])
         if m_exit:
             code = int(m_exit.group(1))
             cmd = str(state.get("last_cmd") or "")
-            _record_exit_code(code, state, now_ts, alarms)
+            _record_exit_code(code, state, now_ts, alarms, cmd=cmd)
             _maybe_flaky_alarm(cmd, c, state, alarms)
         return
 
@@ -356,9 +380,9 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
         if isinstance(entry, list) and len(entry) >= 2:
             t0, cmd = float(entry[0]), str(entry[1])
             _maybe_slow_alarm(cmd, max(0.0, end_ts - t0), state, now_ts, alarms)
-        m_exit = _EXIT_CODE_RE.search(c[:600])
+        m_exit = _EXIT_CODE_RE.search(c[:800])
         if m_exit:
-            _record_exit_code(int(m_exit.group(1)), state, now_ts, alarms)
+            _record_exit_code(int(m_exit.group(1)), state, now_ts, alarms, cmd=cmd)
         _maybe_flaky_alarm(cmd, c, state, alarms)
 
 
@@ -395,9 +419,9 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any], now_ts: floa
                     t0, cmd = float(entry[0]), str(entry[1])
                     _maybe_slow_alarm(cmd, max(0.0, ts - t0), state, now_ts, alarms)
                     if b.get("is_error"):
-                        _record_exit_code(1, state, now_ts, alarms)
+                        _record_exit_code(1, state, now_ts, alarms, cmd=cmd)
                     else:
-                        _record_exit_code(0, state, now_ts, alarms)
+                        _record_exit_code(0, state, now_ts, alarms, cmd=cmd)
             if not has_tool_result and not o.get("isMeta"):
                 state["tool_burst"] = 0
                 state["err_streak"] = 0

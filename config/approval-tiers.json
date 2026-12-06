@@ -126,6 +126,14 @@
         "pretool-bash-dispatch.py",
         "pretool-universal-dispatch.py"
       ]
+    },
+    {
+      "id": "circuit_breakers",
+      "action": "block",
+      "description": "Mid-turn STOP file, 3-strike CLI --help guard, and manage_task polling breaker",
+      "hooks": [
+        "pretool-circuit-breaker.py"
+      ]
     }
   ],
   "optional_per_project": [

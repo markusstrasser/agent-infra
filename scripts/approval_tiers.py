@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = REPO_ROOT / "config" / "approval-tiers.json"
 SKILLS_HOOKS = Path.home() / "Projects" / "skills" / "hooks"
 LOCAL_HOOKS = CLAUDE_DIR / "hooks"
+AGENT_INFRA_HOOKS = REPO_ROOT / "scripts" / "hooks"
 GLOBAL_SETTINGS = CLAUDE_DIR / "settings.json"
 
 # Inject tier + optional per-project — not required in global coverage check.
@@ -51,7 +52,7 @@ def manifest_hooks(data: dict | None = None) -> dict[str, str]:
 
 
 def hook_search_paths() -> list[Path]:
-    return [SKILLS_HOOKS, LOCAL_HOOKS]
+    return [SKILLS_HOOKS, LOCAL_HOOKS, AGENT_INFRA_HOOKS]
 
 
 def resolve_hook_file(name: str) -> Path | None:

@@ -217,3 +217,42 @@ def test_mid_session_attach_suppresses_stale_history_alarms(monkeypatch, tmp_pat
         })
     out = mod.handle_payload({"conversationId": "mid1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 10)
     assert "3 consecutive command failures" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_cli_err_streak_mentions_help_hint_with_quoted_agy_cmdline(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "cli_quoted.jsonl"
+    now = 1_800_000_000.0
+
+    # Benign git diff --quiet exit 1 x3 must NOT trigger ZOOM-OUT ALARM
+    for i in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("git diff --quiet HEAD")}}],
+        })
+        _append(tr, {
+            "type": "GENERIC",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "content": "Command exited with code 1.\n",
+        })
+    assert mod.handle_payload({"conversationId": "q1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+
+    # 3 real land.py failures with JSON-quoted CommandLine + long truncated header -> triggers with --help hint
+    long_prefix = "Created At: x\n" + ("path " * 80) + "\nCommand exited with code 2.\nunrecognized arg"
+    for i in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "created_at": f"2026-12-03T10:01:0{i}Z",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(f"uv run python3 tools/land.py --bad-{i}")}}],
+        })
+        _append(tr, {
+            "type": "GENERIC",
+            "created_at": f"2026-12-03T10:01:0{i}Z",
+            "content": long_prefix,
+        })
+    out = mod.handle_payload({"conversationId": "q1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 60)
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "3 consecutive command failures" in msg
+    assert "land.py --help" in msg
