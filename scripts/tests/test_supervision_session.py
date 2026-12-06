@@ -36,13 +36,79 @@ def test_build_report_schema():
     from datetime import datetime
     r = _fake_record()
     report = ss.build_report([r], days=1, since=datetime(2026, 6, 28), project_filter="agent-infra")
-    assert report["schema"] == "supervision.report.v1"
+    assert report["schema"] == "supervision.report.v2"
+    assert report["vendors"] == ["claude"]
     assert report["correction_events"] == 1
     assert report["correction_rate_pct"] == 10.0
     assert report["governance_denials"] == 0
     assert report["vector"]["raise_autonomy"] == 1
     assert "wasted_pct" not in report
     assert "NEW_AGENCY" not in str(report)
+
+    report_explicit = ss.build_report(
+        [r],
+        days=1,
+        since=datetime(2026, 6, 28),
+        project_filter="agent-infra",
+        vendors=("claude", "agy", "codex"),
+    )
+    assert report_explicit["vendors"] == ["claude", "agy", "codex"]
+
+
+def test_supervision_kpi_uses_unified_loader_and_v2_schema(tmp_path: Path, monkeypatch):
+    """supervision-kpi.py and observe_run must share the same unified multi-vendor population."""
+    import importlib.util
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    spec = importlib.util.spec_from_file_location("supervision_kpi", REPO / "scripts" / "supervision-kpi.py")
+    assert spec and spec.loader
+    kpi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kpi)
+
+    db = tmp_path / "agentlogs.db"
+    now_iso = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            session_pk INTEGER PRIMARY KEY, vendor TEXT, vendor_session_id TEXT,
+            session_uuid TEXT, session_role TEXT, project_slug TEXT, project_root TEXT,
+            start_ts TEXT, end_ts TEXT
+        );
+        CREATE TABLE runs (run_id INTEGER PRIMARY KEY, session_pk INTEGER);
+        CREATE TABLE events (
+            event_id INTEGER PRIMARY KEY, run_id INTEGER, seq INTEGER, ts TEXT,
+            role TEXT, kind TEXT, vendor_kind TEXT, text TEXT
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "agy", "agy-1", "agy-1", "operator", "agent-infra", "/Users/alien/Projects/agent-infra", now_iso, now_iso),
+            (2, "codex", "cx-2", "cx-2", "operator", "agent-infra", "/Users/alien/Projects/agent-infra", now_iso, now_iso),
+        ],
+    )
+    conn.executemany("INSERT INTO runs VALUES (?, ?)", [(10, 1), (20, 2)])
+    conn.executemany(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, 10, 1, now_iso, "user", "user_message", "", "<USER_REQUEST>why ask? it's free? do</USER_REQUEST>"),
+            (2, 20, 1, now_iso, "user", "user_message", "", "that's wrong, check the real file"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(ss, "PROJECTS_DIR", tmp_path / "empty-projects")
+    records = kpi._load_records(datetime.now() - timedelta(days=7), "agent-infra", db_path=db)
+    assert {r.vendor for r in records} == {"agy", "codex"}
+    rep = ss.build_report(records, days=7, since=datetime.now() - timedelta(days=7), project_filter="agent-infra", vendors=kpi.DEFAULT_VENDORS)
+    assert rep["schema"] == "supervision.report.v2"
+    assert rep["vendors"] == ["claude", "agy", "codex"]
+    assert rep["by_vendor"]["agy"]["sessions"] == 1
+    assert rep["by_vendor"]["codex"]["sessions"] == 1
 
 
 def test_build_report_excludes_governance_denials_from_rate_and_vector():

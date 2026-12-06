@@ -101,19 +101,24 @@ def _print_approval_mode_stats(window_days: int, records: list[ss.SessionRecord]
             )
 
 
-def _load_records(since: datetime, project: str | None) -> list[ss.SessionRecord]:
-    from config import extract_project_name
+DEFAULT_VENDORS: tuple[str, ...] = ("claude", "agy", "codex")
 
-    paths = ss.find_sessions_by_date(since)
-    if project:
-        paths = [p for p in paths if extract_project_name(p.parent.name) == project]
-    records: list[ss.SessionRecord] = []
-    for path in paths:
-        try:
-            records.append(ss.analyze_session(path))
-        except Exception as e:
-            print(f"WARN: failed to process {path.name}: {e}", file=sys.stderr)
-    return ss.filter_by_start_date(records, since)
+
+def _parse_vendors(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return DEFAULT_VENDORS
+    out = tuple(v.strip().lower() for v in raw.split(",") if v.strip())
+    return out or DEFAULT_VENDORS
+
+
+def _load_records(
+    since: datetime,
+    project: str | None,
+    *,
+    vendors: tuple[str, ...] = DEFAULT_VENDORS,
+    db_path: Path | None = None,
+) -> list[ss.SessionRecord]:
+    return ss.load_unified_sessions(since, project=project, vendors=vendors, db_path=db_path)
 
 
 def _print_summary(records: list[ss.SessionRecord], args, window_days: int) -> None:
@@ -191,6 +196,13 @@ def _print_summary(records: list[ss.SessionRecord], args, window_days: int) -> N
         parts = [f"{p}={sum(v) / len(v):.1f}" for p, v in sorted(by_project.items())]
         print(f"By project (mean load): {', '.join(parts)}", file=sys.stderr)
 
+    by_vendor: dict[str, int] = defaultdict(int)
+    for r in records:
+        by_vendor[getattr(r, "vendor", "claude") or "claude"] += 1
+    if len(by_vendor) > 1:
+        vparts = [f"{v}={n}" for v, n in sorted(by_vendor.items())]
+        print(f"By vendor (sessions): {', '.join(vparts)}", file=sys.stderr)
+
     air_sessions = [r for r in records if r.air is not None]
     if air_sessions:
         total_hooks = sum(r.hooks_shown for r in air_sessions)
@@ -204,18 +216,16 @@ def _print_summary(records: list[ss.SessionRecord], args, window_days: int) -> N
     _print_approval_mode_stats(window_days, records)
 
 
-def _print_comparison(records: list[ss.SessionRecord], compare_end: datetime, window_days: int, project: str | None) -> None:
+def _print_comparison(
+    records: list[ss.SessionRecord],
+    compare_end: datetime,
+    window_days: int,
+    project: str | None,
+    *,
+    vendors: tuple[str, ...] = DEFAULT_VENDORS,
+) -> None:
     compare_start = compare_end - timedelta(days=window_days)
-    paths = ss.find_sessions_by_date(compare_start, compare_end)
-    from config import extract_project_name
-    if project:
-        paths = [p for p in paths if extract_project_name(p.parent.name) == project]
-    prev: list[ss.SessionRecord] = []
-    for path in paths:
-        try:
-            prev.append(ss.analyze_session(path))
-        except Exception:
-            pass
+    prev = ss.load_unified_sessions(compare_start, compare_end, project=project, vendors=vendors)
     if not prev:
         print(f"No comparison sessions found for period ending {compare_end.date()}", file=sys.stderr)
         return
@@ -240,13 +250,19 @@ def main() -> None:
     group.add_argument("--days", type=int)
     group.add_argument("--since", type=str)
     parser.add_argument("--project", "-p")
+    parser.add_argument(
+        "--vendors",
+        default=",".join(DEFAULT_VENDORS),
+        help="Comma-separated vendor list (default: claude,agy,codex)",
+    )
     parser.add_argument("--output", "-o", help="Write per-session JSONL")
     parser.add_argument(
         "--report", "-r",
-        help="Write observe aggregate report JSON (supervision.report.v1)",
+        help="Write observe aggregate report JSON (supervision.report.v2)",
     )
     parser.add_argument("--compare", metavar="YYYY-MM-DD")
     args = parser.parse_args()
+    vendors = _parse_vendors(args.vendors)
 
     if args.today:
         since = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -258,7 +274,7 @@ def main() -> None:
         since = datetime.now() - timedelta(days=args.days)
         window_days = args.days
 
-    records = _load_records(since, args.project)
+    records = _load_records(since, args.project, vendors=vendors)
     if not records:
         print(f"No sessions started in window (since {since.date()}).", file=sys.stderr)
         sys.exit(0)
@@ -280,6 +296,7 @@ def main() -> None:
             days=window_days if not args.today else 1,
             since=since,
             project_filter=args.project,
+            vendors=vendors,
         )
         for w in report.get("metric_integrity", {}).get("warnings", []):
             print(f"⚠ METRIC_INTEGRITY: {w}", file=sys.stderr)
@@ -291,7 +308,9 @@ def main() -> None:
     _print_summary(records, args, window_days)
 
     if args.compare:
-        _print_comparison(records, datetime.strptime(args.compare, "%Y-%m-%d"), window_days, args.project)
+        _print_comparison(
+            records, datetime.strptime(args.compare, "%Y-%m-%d"), window_days, args.project, vendors=vendors
+        )
 
 
 if __name__ == "__main__":

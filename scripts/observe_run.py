@@ -237,7 +237,13 @@ def prep_supervision(
         for rec in records:
             fh.write(json.dumps(rec.to_kpi_dict()) + "\n")
 
-    report = ss.build_report(records, days=days, since=since, project_filter=project)
+    report = ss.build_report(
+        records,
+        days=days,
+        since=since,
+        project_filter=project,
+        vendors=("claude", "agy", "codex"),
+    )
     (lane / "supervision-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     scope_info = dict(LANE_SCOPE["supervision"])
@@ -246,7 +252,13 @@ def prep_supervision(
     meta = {"lane": "supervision", "artifact_dir": str(lane), **report, **scope_info}
     if project:
         meta["project_filter"] = project
-        fleet_report = ss.build_report(all_records, days=days, since=since, project_filter=None)
+        fleet_report = ss.build_report(
+            all_records,
+            days=days,
+            since=since,
+            project_filter=None,
+            vendors=("claude", "agy", "codex"),
+        )
         (lane / "supervision-fleet-report.json").write_text(
             json.dumps(fleet_report, indent=2), encoding="utf-8",
         )

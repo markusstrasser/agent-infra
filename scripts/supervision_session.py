@@ -510,6 +510,7 @@ def build_report(
     since: datetime,
     project_filter: str | None,
     include_session_rows: bool = False,
+    vendors: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Observe-ready aggregate report — direction vector is the headline."""
     user_turns = sum(r.user_turns for r in records)
@@ -559,8 +560,14 @@ def build_report(
         for k, v in r.vector.items():
             by_project[r.project][k] = by_project[r.project].get(k, 0) + v
 
+    vendors_list = (
+        list(vendors)
+        if vendors is not None
+        else sorted({getattr(r, "vendor", "claude") or "claude" for r in records})
+    )
+
     report: dict[str, Any] = {
-        "schema": "supervision.report.v1",
+        "schema": "supervision.report.v2",
         "generated_at": datetime.now().astimezone().isoformat(),
         "period": {
             "days": days,
@@ -568,6 +575,7 @@ def build_report(
             "until": datetime.now().strftime("%Y-%m-%d"),
         },
         "project_filter": project_filter or "all",
+        "vendors": vendors_list,
         "sessions_analyzed": len(records),
         "user_turns": user_turns,
         "correction_events": correction_events,

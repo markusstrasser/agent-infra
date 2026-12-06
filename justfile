@@ -331,7 +331,7 @@ archive-logs *args:
 observe-drift sessions='5' *args:
     uv run python3 scripts/observe_drift_context.py --sessions {{sessions}} {{args}}
 
-# Observe supervision lane — direction vector report (supervision.report.v1).
+# Observe supervision lane — direction vector report (supervision.report.v2).
 [group('health')]
 supervision-audit days='7' project='' *args:
     #!/usr/bin/env bash
