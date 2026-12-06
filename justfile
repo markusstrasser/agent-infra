@@ -588,7 +588,12 @@ compaction-nuance *args:
 # User #tag annotations from session transcripts
 [group('epistemic')]
 tags *args:
-    uv run python3 ~/Projects/skills/improve/scripts/extract_user_tags.py {{args}}
+    uv run python3 ~/Projects/skills/observe/scripts/extract_user_tags.py {{args}}
+
+# Deterministic $0 repo-truth receipt (net LOC, unwired shadow LOC, suite lag, worktree GB)
+[group('epistemic')]
+truth *args:
+    uv run python3 scripts/repo_truth.py {{args}}
 
 # Hook trigger telemetry (default: last 7 days)
 [group('epistemic')]
