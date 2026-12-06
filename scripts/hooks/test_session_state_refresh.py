@@ -160,3 +160,116 @@ def test_agy_hook_shim_preinvocation_injects_inbox(tmp_path: Path):
     assert len(steps) == 1
     msg = steps[0]["systemMessage"]["systemMessage"]
     assert "Opus landed fix 9999aaa" in msg
+
+
+def test_mission_state_char_truncation_preserves_graveyard_and_next_priorities(monkeypatch, tmp_path: Path):
+    """Positive control for the 19-line / >2200-char arena bug that silently clipped Graveyard."""
+    _setup_env(monkeypatch, tmp_path)
+    repo = tmp_path / "arena"
+    (repo / ".claude").mkdir(parents=True)
+    # 15 lines total (well under 40 lines), >3200 bytes (over 2200 chars).
+    verbose_bullets = "\n".join(
+        f"- **Verbose Candidate {i}:** " + ("metric=0.95 detail " * 14) for i in range(1, 10)
+    )
+    content = (
+        "# Arena Mission State\n\n"
+        "- **HEAD:** `33eb9632`\n"
+        "- **Modal Budget:** `$46.71 / $50.00` (`$3.29` unspent)\n"
+        f"{verbose_bullets}\n"
+        "- **Next Priorities (within `$3.29` remaining cap):**\n"
+        "  1. **Phase 0:** Virgin eval >=1M roots.\n"
+        "  2. **Phase 1:** Blinded Mac playtest.\n"
+        "- **Graveyard:** `Twice` CRN; `--cuda-graph`; `SP3O`; naive BC Rogue.\n"
+    )
+    raw_bytes = len(content.encode("utf-8"))
+    assert len(content.splitlines()) < 40
+    assert raw_bytes > 2200
+    (repo / ".claude" / "mission-state.md").write_text(content, encoding="utf-8")
+
+    mod = _load_mod()
+    out = mod.handle_payload(
+        {"hook_event_name": "SessionStart", "cwd": str(repo), "session_id": "trunc1111"}
+    )
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    # Must preserve head + Next Priorities + Graveyard, and report exact byte count + char/line cap.
+    assert "# Arena Mission State" in ctx
+    assert "Modal Budget" in ctx
+    assert "Next Priorities" in ctx
+    assert "Virgin eval >=1M roots." in ctx
+    assert "Graveyard:" in ctx
+    assert "--cuda-graph" in ctx
+    assert "<=2200 chars / <=40 lines" in ctx
+    assert f"{raw_bytes} bytes" in ctx
+    # Extract mission section alone and verify it respects MISSION_MAX_CHARS.
+    mission_part = ctx.split("\n\nRUNTIME SEATS")[0].split("MISSION STATE (.claude/mission-state.md):\n", 1)[1]
+    assert len(mission_part) <= mod.MISSION_MAX_CHARS
+
+
+def test_mission_state_line_truncation_preserves_heading_graveyard(monkeypatch, tmp_path: Path):
+    """Positive control: >45 short lines still preserves a trailing ## Graveyard section."""
+    _setup_env(monkeypatch, tmp_path)
+    repo = tmp_path / "proj"
+    (repo / ".claude").mkdir(parents=True)
+    body = "\n".join(f"- status line {i}" for i in range(1, 55))
+    content = (
+        "# Proj Mission State\n"
+        f"{body}\n"
+        "## Graveyard\n"
+        "- NEVER retry broken-v1\n"
+    )
+    (repo / ".claude" / "mission-state.md").write_text(content, encoding="utf-8")
+
+    mod = _load_mod()
+    out = mod.handle_payload(
+        {"hook_event_name": "PostCompact", "cwd": str(repo), "session_id": "trunc2222"}
+    )
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "## Graveyard" in ctx
+    assert "NEVER retry broken-v1" in ctx
+    assert "<=2200 chars / <=40 lines" in ctx
+    assert f"{len(content.encode('utf-8'))} bytes" in ctx
+
+
+def test_stop_and_clear_stop_cli_helpers(tmp_path: Path):
+    repo = tmp_path / "arena"
+    repo.mkdir()
+    stop_dir = tmp_path / "STOP"
+    env = os.environ.copy()
+    env["AGENT_STOP_DIR"] = str(stop_dir)
+
+    # Session-targeted STOP file
+    p1 = subprocess.run(
+        [sys.executable, str(HOOK), "--stop", "f4d10691", "Halt: dirtying main", "--from", "coord"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    f_sid = stop_dir / "f4d10691"
+    assert f_sid.is_file(), p1.stdout
+    txt = f_sid.read_text(encoding="utf-8")
+    assert "Halt: dirtying main" in txt
+    assert "from coord" in txt
+
+    # Project-targeted STOP file (--stop project ...)
+    subprocess.run(
+        [sys.executable, str(HOOK), "--stop", "project", "Freeze repo", "--cwd", str(repo)],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    f_proj = stop_dir / "arena"
+    assert f_proj.is_file()
+    assert "Freeze repo" in f_proj.read_text(encoding="utf-8")
+
+    # --clear-stop removes target cleanly
+    p_clr = subprocess.run(
+        [sys.executable, str(HOOK), "--clear-stop", "f4d10691"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert not f_sid.exists()
+    assert "cleared" in p_clr.stdout

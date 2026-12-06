@@ -6,8 +6,10 @@ audit), 14.1% repeated model/quota routing nudges, and 13% manual copy-paste bet
 peer sessions across agy, Claude Code, and Codex.
 
 What it emits (only what is present & relevant; typically ~120-250 tokens):
-  1. Mission State   — `<repo>/.claude/mission-state.md` (<=45 lines: standing auth,
-                       spend cap, graveyard of ruled-out ideas, active ledger path).
+  1. Mission State   — `<repo>/.claude/mission-state.md` (<=2200 chars / <=40 lines:
+                       standing auth, spend cap, graveyard of ruled-out ideas, active
+                       ledger path). Preserves Graveyard / Next Priorities tail blocks
+                       when truncating oversized files.
   2. Live Seats/Quota — 2-line runtime card from `~/.claude/cache/rate-limits.tsv`,
                        today's `llmx-spend-cap-refused-<date>`, and installed CLI
                        seats in `~/.claude/cache/llmx-routing.json`.
@@ -24,8 +26,10 @@ Cadence:
         `.claude/mission-state.md` mtime changed since last injection.
       * Silent (`{}`) on ordinary in-between turns when nothing is unread/changed.
 
-Also ships a 1-command CLI writer so any agent can post to a peer inbox:
+Also ships 1-command CLI writers for peer inbox notes and mid-turn STOP files:
     python3 scripts/hooks/session-state-refresh.py --post "message" [--to broadcast|<sid8>] [--from <label>] [--cwd <dir>]
+    python3 scripts/hooks/session-state-refresh.py --stop <sid8|project> "reason" [--from <label>] [--cwd <dir>]
+    python3 scripts/hooks/session-state-refresh.py --clear-stop <sid8|project> [--cwd <dir>]
 
 Stdlib-only, zero-LLM, <20ms, fail-open (Constitution P10).
 """
@@ -90,6 +94,10 @@ def _inbox_root() -> Path:
     return Path(os.environ.get("AGENT_INBOX_HOME", Path.home() / ".claude" / "inbox"))
 
 
+def _stop_root() -> Path:
+    return Path(os.environ.get("AGENT_STOP_DIR", Path.home() / ".claude" / "STOP"))
+
+
 def _cache_dir() -> Path:
     return Path(os.environ.get("CLAUDE_CACHE_DIR", Path.home() / ".claude" / "cache"))
 
@@ -128,6 +136,108 @@ def _save_state(sid8: str, state: dict[str, Any]) -> None:
         pass
 
 
+_PROTECTED_HEADING_RE = re.compile(
+    r"^(#{1,6})\s+.*?\b(?:graveyard|(?:next\s+)?priorit\w*|ruled[- ]?out|do\s+not\s+retry)\b",
+    re.IGNORECASE,
+)
+_PROTECTED_BULLET_RE = re.compile(
+    r"^([ \t]*)[-*]\s+(?:\*{1,2})?(?:graveyard|(?:next\s+)?priorit\w*|ruled[- ]?out|do\s+not\s+retry)\b",
+    re.IGNORECASE,
+)
+_GRAVEYARD_RE = re.compile(r"\b(?:graveyard|ruled[- ]?out|do\s+not\s+retry)\b", re.IGNORECASE)
+_ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+")
+
+
+def _line_indent(line: str) -> int:
+    expanded = line.expandtabs(2)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _partition_mission_lines(lines: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split mission-state lines into (body, next_priority_protected, graveyard_protected).
+
+    Preserves heading blocks (`## Graveyard`, `## Next Priorities`) and bullet blocks
+    (`- **Graveyard:**`, `- **Next Priorities:**` plus indented sub-bullets) so
+    truncating oversized files drops earlier verbose bullets instead of dead-end history.
+    """
+    body: list[str] = []
+    other_protected: list[str] = []
+    graveyard: list[str] = []
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        mh = _PROTECTED_HEADING_RE.match(ln)
+        if mh:
+            lvl = len(mh.group(1))
+            block = [ln]
+            i += 1
+            while i < n:
+                nxt_h = _ANY_HEADING_RE.match(lines[i])
+                if nxt_h and len(nxt_h.group(1)) <= lvl:
+                    break
+                block.append(lines[i])
+                i += 1
+            while len(block) > 1 and not block[-1].strip():
+                block.pop()
+            if _GRAVEYARD_RE.search(ln):
+                graveyard.extend(block)
+            else:
+                other_protected.extend(block)
+            continue
+
+        mb = _PROTECTED_BULLET_RE.match(ln)
+        if mb:
+            base_ind = len(mb.group(1).expandtabs(2))
+            block = [ln]
+            i += 1
+            while i < n:
+                cur = lines[i]
+                if not cur.strip():
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j < n and _line_indent(lines[j]) > base_ind:
+                        block.append(cur)
+                        i += 1
+                        continue
+                    break
+                if _line_indent(cur) > base_ind:
+                    block.append(cur)
+                    i += 1
+                else:
+                    break
+            if _GRAVEYARD_RE.search(ln):
+                graveyard.extend(block)
+            else:
+                other_protected.extend(block)
+            continue
+
+        body.append(ln)
+        i += 1
+
+    return body, other_protected, graveyard
+
+
+def _fit_lines(lines: list[str], char_budget: int, line_budget: int) -> str:
+    """Keep as many leading lines as fit within char_budget and line_budget."""
+    if char_budget <= 0 or line_budget <= 0 or not lines:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for ln in lines[:line_budget]:
+        sep = 1 if kept else 0
+        if used + sep + len(ln) <= char_budget:
+            kept.append(ln)
+            used += sep + len(ln)
+        else:
+            if not kept and char_budget > 20:
+                kept.append(ln[:char_budget].rstrip())
+            break
+    return "\n".join(kept).rstrip()
+
+
 def _read_mission_state(root: Path | None) -> tuple[str, float]:
     if root is None:
         return "", 0.0
@@ -136,16 +246,52 @@ def _read_mission_state(root: Path | None) -> tuple[str, float]:
         return "", 0.0
     try:
         mtime = p.stat().st_mtime
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "", 0.0
-    trimmed = [ln for ln in lines[:MISSION_MAX_LINES]]
-    text = "\n".join(trimmed).strip()
-    if len(text) > MISSION_MAX_CHARS:
-        text = text[:MISSION_MAX_CHARS].rstrip() + "\n[... truncated; keep .claude/mission-state.md <=40 lines]"
-    elif len(lines) > MISSION_MAX_LINES:
-        text += f"\n[... {len(lines) - MISSION_MAX_LINES} lines omitted; keep <=40 lines]"
-    return text, mtime
+
+    raw_bytes = len(raw_text.encode("utf-8"))
+    lines = raw_text.splitlines()
+    full_text = "\n".join(lines).strip()
+    if len(lines) <= MISSION_MAX_LINES and len(full_text) <= MISSION_MAX_CHARS:
+        return full_text, mtime
+
+    body_lines, other_prot, graveyard_lines = _partition_mission_lines(lines)
+    protected_lines = [*other_prot, *graveyard_lines]
+
+    if not protected_lines:
+        notice = (
+            f"[... truncated ({raw_bytes} bytes, {len(lines)} lines); "
+            f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines]"
+        )
+        head = _fit_lines(body_lines, MISSION_MAX_CHARS - len(notice) - 1, max(1, MISSION_MAX_LINES - 1))
+        return (f"{head}\n{notice}" if head else notice), mtime
+
+    notice = (
+        f"[... middle truncated ({raw_bytes} bytes, {len(lines)} lines); "
+        f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines]"
+    )
+    tail_budget = MISSION_MAX_CHARS - len(notice) - 2
+    protected_text = "\n".join(protected_lines).strip()
+
+    if len(protected_text) > tail_budget:
+        # Protected blocks alone exceed budget: prioritize Graveyard verbatim, then fit Next Priorities.
+        gy_text = "\n".join(graveyard_lines).strip()
+        if gy_text:
+            if len(gy_text) > tail_budget:
+                gy_text = gy_text[:tail_budget].rstrip()
+            rem = tail_budget - len(gy_text) - 1
+            np_text = _fit_lines(other_prot, rem, max(0, MISSION_MAX_LINES - len(graveyard_lines) - 2))
+            protected_text = f"{np_text}\n{gy_text}" if np_text else gy_text
+        else:
+            protected_text = _fit_lines(protected_lines, tail_budget, max(1, MISSION_MAX_LINES - 2))
+
+    body_char_budget = MISSION_MAX_CHARS - len(protected_text) - len(notice) - 2
+    body_line_budget = max(1, MISSION_MAX_LINES - len(protected_text.splitlines()) - 1)
+    head = _fit_lines(body_lines, body_char_budget, body_line_budget)
+
+    parts = [part for part in (head, notice, protected_text) if part]
+    return "\n".join(parts), mtime
 
 
 def _fmt_delta(seconds: float) -> str:
@@ -378,13 +524,76 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
     }
 
 
+def _resolve_stop_target(target: str, cwd: str) -> str:
+    raw = target.strip()
+    if raw.lower() in ("project", "."):
+        _, project = _repo_root_and_project(cwd or os.getcwd())
+        return project
+    safe = re.sub(r"[^a-zA-Z0-9._-]", "", raw)[:64]
+    if not safe or safe in (".", ".."):
+        raise ValueError(f"invalid STOP target: {target!r}")
+    return safe
+
+
+def write_stop_file(target: str, reason: str, *, cwd: str = "", sender: str = "") -> Path:
+    safe_target = _resolve_stop_target(target, cwd)
+    stop_dir = _stop_root()
+    stop_dir.mkdir(parents=True, exist_ok=True)
+    path = stop_dir / safe_target
+    who = (
+        sender
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")[:8]
+        or os.environ.get("CLAUDE_SESSION_ID", "")[:8]
+        or "operator"
+    )
+    ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    msg = reason.strip() or "Halt immediately and await operator instructions."
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(f"STOP ({ts} from {who}): {msg}\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def clear_stop_file(target: str, *, cwd: str = "") -> tuple[Path, bool]:
+    safe_target = _resolve_stop_target(target, cwd)
+    path = _stop_root() / safe_target
+    if path.is_file():
+        path.unlink()
+        return path, True
+    return path, False
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Runtime state refresh hook and peer inbox writer.")
+    ap = argparse.ArgumentParser(description="Runtime state refresh hook, peer inbox writer, and STOP helper.")
     ap.add_argument("--post", default="", help="Post a message to the project's peer inbox and exit.")
     ap.add_argument("--to", default="broadcast", help="Recipient: 'broadcast' or peer session 8-char ID.")
     ap.add_argument("--from", dest="sender", default="", help="Sender label (default: session id prefix).")
     ap.add_argument("--cwd", default="", help="Project directory (default: current working directory).")
+    ap.add_argument(
+        "--stop",
+        nargs=2,
+        metavar=("TARGET", "REASON"),
+        default=None,
+        help="Write a mid-turn PreToolUse STOP file for <sid8|session_id|project_slug|project> and exit.",
+    )
+    ap.add_argument(
+        "--clear-stop",
+        default="",
+        metavar="TARGET",
+        help="Remove a previously written PreToolUse STOP file and exit.",
+    )
     args = ap.parse_args(argv)
+
+    if args.stop is not None:
+        target, reason = args.stop
+        path = write_stop_file(target, reason, cwd=args.cwd or os.getcwd(), sender=args.sender)
+        print(f"stopped {path}")
+        return 0
+
+    if args.clear_stop:
+        path, removed = clear_stop_file(args.clear_stop, cwd=args.cwd or os.getcwd())
+        print(f"{'cleared' if removed else 'not found:'} {path}")
+        return 0
 
     if args.post:
         path = post_inbox_message(args.cwd or os.getcwd(), args.post, to=args.to, sender=args.sender)
