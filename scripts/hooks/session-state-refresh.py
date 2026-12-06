@@ -55,6 +55,7 @@ MISSION_MAX_LINES = 45
 MISSION_MAX_CHARS = 2200
 INBOX_MAX_MSGS = 8
 INBOX_MAX_CHARS_PER_MSG = 800
+BROADCAST_TTL_S = 24 * 3600
 STATE_TTL_S = 7 * 86400
 
 
@@ -389,16 +390,36 @@ def _read_seats_card(now: float) -> str:
     return "\n".join(lines)
 
 
-def _drain_inbox(project: str, sid8: str, offsets: dict[str, int]) -> list[str]:
+def _parse_iso_ts(raw: str) -> float | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _drain_inbox(
+    project: str,
+    sid8: str,
+    offsets: dict[str, int],
+    *,
+    now_ts: float | None = None,
+) -> list[str]:
     inbox_dir = _inbox_root() / project
     if not inbox_dir.is_dir():
         return []
-    targets = [inbox_dir / "broadcast.jsonl"]
+    now_val = time.time() if now_ts is None else now_ts
+    try:
+        bcast_ttl = float(os.environ.get("AGENT_INBOX_BROADCAST_TTL_S", str(BROADCAST_TTL_S)))
+    except ValueError:
+        bcast_ttl = float(BROADCAST_TTL_S)
+    targets = [(inbox_dir / "broadcast.jsonl", True)]
     if sid8:
-        targets.append(inbox_dir / f"{sid8}.jsonl")
+        targets.append((inbox_dir / f"{sid8}.jsonl", False))
 
     drained: list[str] = []
-    for path in targets:
+    for path, is_broadcast in targets:
         if not path.is_file():
             continue
         key = path.name
@@ -432,8 +453,13 @@ def _drain_inbox(project: str, sid8: str, offsets: dict[str, int]) -> list[str]:
             msg = str(obj.get("message") or obj.get("text") or "").strip()
             if not msg:
                 continue
-            ts = str(obj.get("ts") or "")[11:16]
-            prefix = f"[{ts} from {sender}]" if ts else f"[from {sender}]"
+            raw_ts = str(obj.get("ts") or "")
+            if is_broadcast and bcast_ttl > 0:
+                msg_ts = _parse_iso_ts(raw_ts)
+                if msg_ts is not None and (now_val - msg_ts) > bcast_ttl:
+                    continue  # drop stale broadcasts so new sessions don't get days-old alerts
+            ts_label = raw_ts[5:16].replace("T", " ") if len(raw_ts) >= 16 else raw_ts
+            prefix = f"[{ts_label} from {sender}]" if ts_label else f"[from {sender}]"
             drained.append(f"- {prefix} {msg[:INBOX_MAX_CHARS_PER_MSG]}")
 
     return drained[-INBOX_MAX_MSGS:]
@@ -484,7 +510,7 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
         since = state["turns"] - last_refresh
         do_refresh = mission_changed or (since >= interval)
 
-    inbox_msgs = _drain_inbox(project, sid8, state["offsets"])
+    inbox_msgs = _drain_inbox(project, sid8, state["offsets"], now_ts=now_ts)
 
     sections: list[str] = []
     if do_refresh:

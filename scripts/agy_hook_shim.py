@@ -75,14 +75,51 @@ def _state_dir() -> Path:
     return Path(os.environ.get("AGY_HOOK_STATE_DIR", "/tmp/agy-hook-seen"))
 
 
-def _dedupe_pre_invocation(conversation_id: str, last_user_input: str, cmd_sig: str) -> bool:
-    """Return True if this `(conversationId, lastUserInput)` was already processed."""
+def _latest_user_turn_token(transcript_path: str) -> str:
+    """Return a cheap per-turn token (byte offset of the latest USER_INPUT line) so repeating
+    an identical prompt ('continue', 'continue') fires PreInvocation hooks on the new turn
+    while multiple model calls within the same turn still dedupe."""
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path)
+    if not p.is_file():
+        return ""
+    try:
+        size = p.stat().st_size
+        read_start = max(0, size - 262_144)
+        with p.open("rb") as fh:
+            if read_start > 0:
+                fh.seek(read_start)
+                fh.readline()
+            base = fh.tell()
+            data = fh.read()
+        last_off = -1
+        pos = 0
+        for line in data.splitlines(keepends=True):
+            if b'"USER_INPUT"' in line and b'"type"' in line:
+                last_off = base + pos
+            pos += len(line)
+        return str(last_off) if last_off >= 0 else ""
+    except OSError:
+        return ""
+
+
+def _dedupe_pre_invocation(
+    conversation_id: str,
+    last_user_input: str,
+    cmd_sig: str,
+    *,
+    turn_token: str = "",
+) -> bool:
+    """Return True if this `(conversationId, turn_token, lastUserInput)` was already processed."""
     if os.environ.get("AGY_HOOK_NO_DEDUPE") == "1":
         return False
     if not last_user_input.strip():
         return True
     safe_cid = "".join(c for c in (conversation_id or "default") if c.isalnum() or c in "-_")[:64]
-    key = hashlib.sha256(f"{cmd_sig}\n{last_user_input}".encode("utf-8", errors="replace")).hexdigest()
+    key = hashlib.sha256(
+        f"{cmd_sig}\n{turn_token}\n{last_user_input}".encode("utf-8", errors="replace")
+    ).hexdigest()
     state_dir = _state_dir()
     state_file = state_dir / f"{safe_cid}-{cmd_sig[:12]}.hash"
     try:
@@ -395,10 +432,14 @@ def handle(
         cmd_sig = hashlib.sha256(
             "\0".join([*commands, *(f"{s}:{c}" for s, c in conditional_list), *repo_hook_list]).encode("utf-8")
         ).hexdigest()
+        turn_token = _latest_user_turn_token(
+            str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+        )
         if _dedupe_pre_invocation(
             str(payload.get("conversationId") or ""),
             str(payload.get("lastUserInput") or ""),
             cmd_sig,
+            turn_token=turn_token,
         ):
             return {}
 

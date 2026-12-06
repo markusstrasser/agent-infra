@@ -123,6 +123,30 @@ def test_peer_inbox_delivers_once_and_skips_self_echo(monkeypatch, tmp_path: Pat
     assert "check bench.py line 42" not in re_start["hookSpecificOutput"]["additionalContext"]
 
 
+def test_peer_inbox_drops_stale_broadcasts_and_shows_date(monkeypatch, tmp_path: Path):
+    _, inbox_dir, _ = _setup_env(monkeypatch, tmp_path)
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    mod = _load_mod()
+    bcast = inbox_dir / "demo-repo" / "broadcast.jsonl"
+    bcast.parent.mkdir(parents=True)
+    # One 48h-old broadcast (stale) and one 1h-old broadcast (fresh)
+    rows = [
+        {"ts": "2026-12-04T08:15:00Z", "from": "old-peer", "to": "broadcast", "message": "stale P0 landed"},
+        {"ts": "2026-12-06T09:30:00Z", "from": "new-peer", "to": "broadcast", "message": "fresh fix landed"},
+    ]
+    bcast.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    now = 1_796_553_000.0  # 2026-12-06T10:30:00Z
+    out = mod.handle_payload(
+        {"hook_event_name": "SessionStart", "cwd": str(repo), "session_id": "fresh999"},
+        now=now,
+    )
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "stale P0 landed" not in ctx
+    assert "fresh fix landed" in ctx
+    assert "[12-06 09:30 from new-peer]" in ctx
+
+
 def test_agy_hook_shim_preinvocation_injects_inbox(tmp_path: Path):
     repo = tmp_path / "demo-repo"
     repo.mkdir()

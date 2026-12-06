@@ -184,6 +184,35 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
         msg3 = third["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "CONTINUATION DIRECTIVE" in msg3, msg3
 
+        # Repeating the EXACT same user prompt ("Continue from where you left off") on a NEW
+        # USER_INPUT turn in the transcript MUST NOT be deduped!
+        tr = Path(tmp) / "transcript.jsonl"
+        tr.write_text(
+            json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n",
+            encoding="utf-8",
+        )
+        turn_a = _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=env,
+        )
+        assert turn_a.get("injectSteps"), turn_a
+        # Same turn (no new USER_INPUT line) still dedupes
+        assert _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=env,
+        ) == {}
+        # Appending a second identical USER_INPUT turn fires hooks again
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n")
+        turn_b = _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=env,
+        )
+        assert turn_b.get("injectSteps"), turn_b
+
 
 def test_stop_mass_deletion_and_continuation_guard() -> None:
     stop_guard = SKILLS_HOOKS / "stop-mass-deletion-guard.py"

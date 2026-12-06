@@ -354,7 +354,7 @@ def _record_exit_code(
     if state["err_streak"] >= ERR_STREAK_THRESHOLD and (now_ts - last_err >= ERR_COOLDOWN_S):
         state["err_last_alarm"] = now_ts
         cli_hint = (
-            f" PreToolUse circuit breaker will block the next '{cli}' call until `{CLI_HELP_HINTS[cli]}` is run."
+            f" Run `{CLI_HELP_HINTS[cli]}` to verify the real '{cli}' CLI flags before retrying."
             if cli and cli in CLI_HELP_HINTS
             else ""
         )
