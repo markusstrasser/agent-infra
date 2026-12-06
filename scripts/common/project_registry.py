@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 MIRRORED_REPOS = (
-    "agent-infra", "intel", "genomics", "publishing", "personal",
+    "agent-infra", "intel", "publishing", "personal",
     "substrate", "imagegen", "ext",
 )
 SKILL_REPOS = ("skills", *MIRRORED_REPOS)

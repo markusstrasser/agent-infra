@@ -16,7 +16,6 @@ METRICS_FILE = CLAUDE_DIR / "epistemic-metrics.jsonl"
 
 PROJECT_ROOTS = {
     "intel": Path.home() / "Projects" / "intel",
-    "genomics": Path.home() / "Projects" / "genomics",
     "personal": Path.home() / "Projects" / "personal",
     "agent-infra": Path.home() / "Projects" / "agent-infra",
     "spaced": Path.home() / "Projects" / "spaced",
