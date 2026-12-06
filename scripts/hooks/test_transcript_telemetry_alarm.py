@@ -282,168 +282,84 @@ def test_read_file_generic_outputs_do_not_trigger_error_streak_or_fake_bg_start(
     assert state["bg_starts"] == {}
 
 
-def test_context_budget_300k_alarm_cooldown_compaction_reset_and_claude_dialect(monkeypatch, tmp_path: Path):
+def test_high_context_never_emits_stop_or_handoff_alarm(monkeypatch, tmp_path: Path):
+    """Regression control (2026-12-06 operator catch on agy 5b6c6e56): crossing 300K+
+    (pre- or post-compact) must NOT emit a context-budget handoff alarm — runtimes
+    auto-compact natively and agents should keep working autonomously."""
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
     mod = _load_mod()
-    tr = tmp_path / "ctx_agy.jsonl"
     now = 1_800_000_000.0
 
-    # Negative control: 299K total context (input + cache_read) stays silent
-    _append(tr, {
-        "type": "PLANNER_RESPONSE",
-        "created_at": "2026-12-06T10:00:00Z",
-        "input_tokens": 9_000,
-        "cache_read_tokens": 290_000,
-    })
-    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+    # Antigravity pre-compact (312K) and post-compact #1 (420K) stay completely silent
+    tr_agy = tmp_path / "ctx_agy.jsonl"
+    _append(tr_agy, {"type": "PLANNER_RESPONSE", "input_tokens": 12_000, "cache_read_tokens": 300_000})
+    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr_agy), "cwd": str(tmp_path)}, now=now) == {}
+    _append(tr_agy, {"type": "CHECKPOINT", "input_tokens": 5_000, "cache_read_tokens": 40_000})
+    _append(tr_agy, {"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 400_000})
+    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr_agy), "cwd": str(tmp_path)}, now=now + 60) == {}
 
-    # Positive control: crossing 300K triggers CONTEXT BUDGET ALARM
-    _append(tr, {
-        "type": "PLANNER_RESPONSE",
-        "created_at": "2026-12-06T10:01:00Z",
-        "input_tokens": 12_000,
-        "cache_read_tokens": 300_000,
-    })
-    out = mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 60)
-    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "CONTEXT BUDGET ALARM (312K tokens >= 300K)" in msg
-    assert "/compact" in msg
-
-    # Cooldown control: another >300K turn 5 min later (<20 min cooldown) stays silent
-    _append(tr, {
-        "type": "PLANNER_RESPONSE",
-        "created_at": "2026-12-06T10:06:00Z",
-        "input_tokens": 10_000,
-        "cache_read_tokens": 325_000,
-    })
-    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 360) == {}
-
-    # Compaction reset: dropping below 240K resets cooldown so a later >300K climb warns immediately
-    _append(tr, {
-        "type": "PLANNER_RESPONSE",
-        "created_at": "2026-12-06T10:07:00Z",
-        "input_tokens": 5_000,
-        "cache_read_tokens": 95_000,
-    })
-    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 420) == {}
-    _append(tr, {
-        "type": "PLANNER_RESPONSE",
-        "created_at": "2026-12-06T10:08:00Z",
-        "input_tokens": 15_000,
-        "cache_read_tokens": 295_000,
-    })
-    out2 = mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 480)
-    msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K, post-compact #1)" in msg2
-    assert "do NOT chain another /compact" in msg2
-
-    # Same-batch compaction suppresses stale >300K alarm if already compacted to <240K before hook ran
-    tr_batch = tmp_path / "ctx_batch.jsonl"
-    _append(tr_batch, {"type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 340_000})
-    _append(tr_batch, {"type": "PLANNER_RESPONSE", "input_tokens": 4_000, "cache_read_tokens": 80_000})
-    assert mod.handle_payload({"conversationId": "ctxb", "transcriptPath": str(tr_batch), "cwd": str(tmp_path)}, now=now) == {}
-
-    # Claude dialect usage accounting (input + cache_read + cache_creation >= 300K)
+    # Claude pre-compact and post-compact #1 stay completely silent too
     tr_cl = tmp_path / "ctx_claude.jsonl"
     _append(tr_cl, {
         "type": "assistant",
-        "timestamp": "2026-12-06T10:10:00Z",
-        "message": {
-            "content": [{"type": "text", "text": "ok"}],
-            "usage": {
-                "input_tokens": 5_000,
-                "cache_read_input_tokens": 280_000,
-                "cache_creation_input_tokens": 25_000,
-            },
-        },
+        "isSidechain": False,
+        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 320_000}},
     })
-    out_cl = mod.handle_payload(
+    assert mod.handle_payload(
         {"hook_event_name": "PostToolUse", "session_id": "ctx-cl", "transcript_path": str(tr_cl), "cwd": str(tmp_path)},
         dialect="claude",
         now=now,
-    )
-    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K)" in out_cl["hookSpecificOutput"]["additionalContext"]
+    ) == {}
+    _append(tr_cl, {"type": "system", "subtype": "compact_boundary", "isSidechain": False})
+    _append(tr_cl, {"type": "user", "isCompactSummary": True, "isSidechain": False, "message": {"content": "summary"}})
+    _append(tr_cl, {
+        "type": "assistant",
+        "isSidechain": False,
+        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 350_000}},
+    })
+    assert mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "ctx-cl", "transcript_path": str(tr_cl), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now + 120,
+    ) == {}
 
 
-def test_sidechain_isolation_explicit_compaction_escalation_and_flock_contention(monkeypatch, tmp_path: Path):
+def test_sidechain_isolation_and_flock_contention(monkeypatch, tmp_path: Path):
     import fcntl
 
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
     mod = _load_mod()
-    tr = tmp_path / "cl_compact.jsonl"
+    tr = tmp_path / "cl_side.jsonl"
     now = 1_800_000_000.0
 
-    # Main turn crosses 300K -> initial alarm (compact_count=0)
-    _append(tr, {
-        "type": "assistant",
-        "isSidechain": False,
-        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 305_000}},
-    })
-    out1 = mod.handle_payload(
-        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
-        dialect="claude",
-        now=now,
-    )
-    msg1 = out1["hookSpecificOutput"]["additionalContext"]
-    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K):" in msg1
-    assert "post-compact" not in msg1
-
-    # D2: inline isSidechain low-context turn MUST NOT reset ctx_last_alarm or increment compact_count!
-    _append(tr, {
-        "type": "assistant",
-        "isSidechain": True,
-        "message": {"content": [], "usage": {"input_tokens": 2_000, "cache_read_input_tokens": 18_000}},
-    })
-    _append(tr, {
-        "type": "assistant",
-        "isSidechain": False,
-        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 315_000}},
-    })
-    # Within 20m cooldown -> MUST stay silent (proving sidechain did NOT reset cooldown)
+    # Sidechain tool failures must NOT count toward main session's err_streak
+    for i in range(3):
+        tid = f"sc-{i}"
+        _append(tr, {
+            "type": "assistant",
+            "isSidechain": True,
+            "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"git bad-{i}"}}]},
+        })
+        _append(tr, {
+            "type": "user",
+            "isSidechain": True,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "error"}]},
+        })
     assert mod.handle_payload(
-        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
-        dialect="claude",
-        now=now + 60,
-    ) == {}
-    assert mod._load_state("cmp1")["compact_count"] == 0
-
-    # Explicit compact_boundary + paired isCompactSummary -> counts as 1 compaction (not 2) and resets alarm
-    _append(tr, {"type": "system", "subtype": "compact_boundary", "isSidechain": False})
-    _append(tr, {"type": "user", "isCompactSummary": True, "isSidechain": False, "message": {"content": "summary"}})
-    _append(tr, {
-        "type": "assistant",
-        "isSidechain": False,
-        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 310_000}},
-    })
-    out2 = mod.handle_payload(
-        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
-        dialect="claude",
-        now=now + 120,
-    )
-    msg2 = out2["hookSpecificOutput"]["additionalContext"]
-    assert "post-compact #1" in msg2
-    assert "do NOT chain another /compact" in msg2
-    assert mod._load_state("cmp1")["compact_count"] == 1
-
-    # D3: fresh post-compact session starting with isCompactSummary (no boundary) seeds compact_count=1
-    tr_resumed = tmp_path / "resumed.jsonl"
-    _append(tr_resumed, {"type": "user", "isCompactSummary": True, "message": {"content": "continued summary"}})
-    _append(tr_resumed, {
-        "type": "assistant",
-        "message": {"content": [], "usage": {"input_tokens": 10_000, "cache_read_input_tokens": 300_000}},
-    })
-    out_r = mod.handle_payload(
-        {"hook_event_name": "PostToolUse", "session_id": "res1", "transcript_path": str(tr_resumed), "cwd": str(tmp_path)},
+        {"hook_event_name": "PostToolUse", "session_id": "side1", "transcript_path": str(tr), "cwd": str(tmp_path)},
         dialect="claude",
         now=now,
-    )
-    assert "post-compact #1" in out_r["hookSpecificOutput"]["additionalContext"]
+    ) == {}
+    assert mod._load_state("side1")["err_streak"] == 0
 
     # D5: when another parallel process holds the session flock, handle_payload returns {} cleanly (no dup alarm)
     lock_path = tmp_path / "state" / "lock1.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     tr_lock = tmp_path / "lock.jsonl"
-    _append(tr_lock, {"type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 310_000})
+    for i in range(3):
+        _append(tr_lock, {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"modal bad-{i}"}}]})
+        _append(tr_lock, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 2.\nerror"})
     with lock_path.open("a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
@@ -454,10 +370,10 @@ def test_sidechain_isolation_explicit_compaction_escalation_and_flock_contention
             ) == {}
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
-    # Once unlocked, the next call processes the delta normally
+    # Once unlocked, the next call processes the delta normally and fires ZOOM-OUT ALARM
     out_l = mod.handle_payload(
         {"conversationId": "lock1", "transcriptPath": str(tr_lock), "cwd": str(tmp_path)},
         dialect="agy",
         now=now,
     )
-    assert "CONTEXT BUDGET ALARM" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "ZOOM-OUT ALARM" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]
