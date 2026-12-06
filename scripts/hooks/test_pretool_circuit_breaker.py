@@ -502,3 +502,170 @@ def test_background_task_failures_and_user_turn_reset(monkeypatch, tmp_path: Pat
         dialect="agy",
         now=t0 + 15,
     ) is None
+
+
+# ── Opus review (#44) regression tests (Probes 1-4) ───────────────────────────
+
+
+def test_stop_exempts_clear_stop_coord_tools_and_project_writer(monkeypatch, tmp_path: Path):
+    """Positive control for Opus #44 Finding 4 (STOP self-deadlock & reporting)."""
+    stop_dir, _ = _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_stop_escape")
+    repo = tmp_path / "arena"
+    repo.mkdir()
+    stop_dir.mkdir(parents=True)
+    (stop_dir / "arena").write_text("STOP (2026-12-06T14:00:00Z from coord111): halt workers\n", encoding="utf-8")
+
+    def call(sid: str, tool: str, args: dict) -> str | None:
+        return mod.evaluate(
+            {"conversationId": sid, "cwd": str(repo), "toolCall": {"name": tool, "args": args}},
+            dialect="agy",
+        )
+
+    # Halted worker is blocked on normal tools, and deny text names both `rm` and `--clear-stop`.
+    denied = call("work2222-aaaa", "run_command", {"CommandLine": "ls -la"})
+    assert denied is not None
+    assert "rm " in denied
+    assert "--clear-stop arena" in denied
+    assert "post_message" in denied
+
+    # Halted worker CAN report status and park cleanly.
+    assert call("work2222-aaaa", "post_message", {"text": "@coordinator halted"}) is None
+    assert call("work2222-aaaa", "swarm_wait", {"since": 10}) is None
+    assert call("work2222-aaaa", "send_message", {"text": "halted"}) is None
+
+    # Clean single-segment --clear-stop command is allowed; chained bypass is still blocked!
+    clear_cmd = "python3 ~/Projects/agent-infra/scripts/hooks/session-state-refresh.py --clear-stop arena"
+    assert call("work2222-aaaa", "run_command", {"CommandLine": clear_cmd}) is None
+    assert call("work2222-aaaa", "run_command", {"CommandLine": f"{clear_cmd} && echo pwned"}) is not None
+
+    # Writer session (`coord111`) is NOT self-deadlocked by its own project-level STOP file.
+    assert call("coord111-zzzz", "run_command", {"CommandLine": "git status"}) is None
+
+    # Session-targeted STOP file STILL halts `coord111` even if writer matches.
+    (stop_dir / "coord111").write_text("STOP (2026-12-06T14:00:00Z from coord111): halt self\n", encoding="utf-8")
+    assert call("coord111-zzzz", "run_command", {"CommandLine": "git status"}) is not None
+
+
+def test_read_file_and_read_board_outputs_never_count_as_shell_failures_or_bg_starts(monkeypatch, tmp_path: Path):
+    """Positive control for Opus #44 Finding 1 (GENERIC non-run_command isolation)."""
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_generic_iso")
+    tr = tmp_path / "review.jsonl"
+    sid = "rev-iso-1"
+
+    _append(tr, {"type": "USER_INPUT", "content": "<USER_REQUEST>review logs</USER_REQUEST>"})
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git status"}}],
+    })
+    _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 0.\nclean"})
+
+    # 3 read_file / read_board results quoting exit codes AND bg-task regex source
+    for i in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": f"/x/ci_{i}.log"}},
+                {"name": "read_board", "args": {"since": i}},
+            ],
+        })
+        _append(tr, {
+            "type": "GENERIC",
+            "content": "Created At: x\nShowing lines 1-20\n1: Command exited with code 1.\nTool is running as a background task with task id: \\s*(\\S+)(?:\\s+Task",
+        })
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 1.\n"})
+
+    res = mod.evaluate(
+        {
+            "conversationId": sid,
+            "cwd": str(tmp_path),
+            "transcriptPath": str(tr),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git log --oneline -3"}},
+        },
+        dialect="agy",
+    )
+    assert res is None
+    state, _ = mod._load_state(sid)
+    assert state["bg_starts"] == {}
+    assert state["cli_streaks"].get("git", 0) == 0
+
+
+def test_multi_cli_chain_does_not_misattribute_but_blocks_already_locked_cli(monkeypatch, tmp_path: Path):
+    """Positive control for Opus #44 Finding 2 (multi-CLI chains)."""
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_chains")
+    tr = tmp_path / "chain.jsonl"
+    sid = "chain-1"
+
+    # 3 failures of chained `git ... && cargo nextest ...` must NOT misattribute to git or cargo
+    for _ in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git -C repo diff --stat && cargo nextest run -p arena-core"}}],
+        })
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 100.\ntest failed"})
+
+    assert mod.evaluate(
+        {"conversationId": sid, "cwd": str(tmp_path), "transcriptPath": str(tr),
+         "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}},
+        dialect="agy",
+    ) is None
+
+    # Security control: if land.py IS locked via 3 standalone failures, chaining `git status && land.py` STILL blocks!
+    for i in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"uv run python3 tools/land.py --bad-{i}"}}],
+        })
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 2.\nerror: unrecognized arguments"})
+
+    blocked = mod.evaluate(
+        {"conversationId": sid, "cwd": str(tmp_path), "transcriptPath": str(tr),
+         "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && uv run python3 tools/land.py --bad-3"}}},
+        dialect="agy",
+    )
+    assert blocked is not None
+    assert "land.py" in blocked
+
+
+def test_edit_fix_loop_exempts_land_and_git_while_usage_errors_still_lock(monkeypatch, tmp_path: Path):
+    """Positive control for Opus #44 Finding 3 (universal edit-fix exemption vs CLI usage errors)."""
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_edit_all")
+    tr = tmp_path / "edit_land.jsonl"
+    sid = "edit-land-1"
+
+    # 3x edit -> land.py clippy gate failure (non-usage error) must NOT lock land.py
+    for _ in range(3):
+        _append(tr, {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {}}]})
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nedited"})
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "uv run python3 tools/land.py --name a --item p m"}}],
+        })
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 1.\nclippy gate failed"})
+
+    assert mod.evaluate(
+        {"conversationId": sid, "cwd": str(tmp_path), "transcriptPath": str(tr),
+         "toolCall": {"name": "run_command", "args": {"CommandLine": "uv run python3 tools/land.py --name a --item p m"}}},
+        dialect="agy",
+    ) is None
+
+    # Contrast: 3x edit -> land.py CLI usage error STILL locks out land.py until --help!
+    for i in range(3):
+        _append(tr, {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {}}]})
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nedited"})
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"uv run python3 tools/land.py --bogus-{i}"}}],
+        })
+        _append(tr, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 2.\nerror: unrecognized arguments: --bogus"})
+
+    blocked = mod.evaluate(
+        {"conversationId": sid, "cwd": str(tmp_path), "transcriptPath": str(tr),
+         "toolCall": {"name": "run_command", "args": {"CommandLine": "uv run python3 tools/land.py --bogus-3"}}},
+        dialect="agy",
+    )
+    assert blocked is not None
+    assert "land.py" in blocked

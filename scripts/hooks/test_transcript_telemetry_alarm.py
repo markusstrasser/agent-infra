@@ -256,3 +256,27 @@ def test_cli_err_streak_mentions_help_hint_with_quoted_agy_cmdline(monkeypatch, 
     msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "3 consecutive command failures" in msg
     assert "land.py --help" in msg
+
+
+def test_read_file_generic_outputs_do_not_trigger_error_streak_or_fake_bg_start(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "read_only.jsonl"
+    now = 1_800_000_000.0
+
+    for i in range(3):
+        _append(tr, {
+            "type": "PLANNER_RESPONSE",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/log_{i}.txt"}}],
+        })
+        _append(tr, {
+            "type": "GENERIC",
+            "created_at": f"2026-12-03T10:00:0{i}Z",
+            "content": "Created At: x\nCommand exited with code 1.\nTool is running as a background task with task id: \\s*(\\S+)",
+        })
+
+    assert mod.handle_payload({"conversationId": "r1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+    state = mod._load_state("r1")
+    assert state["err_streak"] == 0
+    assert state["bg_starts"] == {}

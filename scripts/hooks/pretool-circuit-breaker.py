@@ -41,8 +41,11 @@ if str(_HOOK_DIR) not in sys.path:
 
 from cli_breaker_lib import (
     CLI_HELP_HINTS,
+    TRACKED_CLIS,
     extract_tracked_cli,
+    extract_tracked_clis,
     is_benign_git_predicate,
+    is_clear_stop_only_cmd,
     is_cli_help_cmd,
     is_cli_usage_error,
     resolve_project_slug,
@@ -56,12 +59,15 @@ INITIAL_TAIL_BYTES = 131_072
 MID_SESSION_ATTACH_BYTES = 16_384
 
 _BG_START_RE = re.compile(
-    r"Tool is running as a background task with task id:\s*(\S+)(?:\s+Task Description:\s*(.*))?",
+    r"Tool is running as a background task with task id:\s*([A-Za-z0-9._/-]+)(?:\s+Task Description:\s*(.*))?",
     re.DOTALL,
 )
 _BG_DONE_RE = re.compile(r'Task id "([^"]+)" finished with result:')
-_EXIT_CODE_RE = re.compile(r"(?:Command exited with code|Exit code)\s+(\d+)", re.IGNORECASE)
+_EXIT_CODE_RE = re.compile(r"^(?:Command exited with code|Exit code)\s+(\d+)\.?\s*$", re.IGNORECASE | re.MULTILINE)
 _GIT_FATAL_RE = re.compile(r"\bfatal:|\busage:", re.IGNORECASE)
+_STOP_WRITER_RE = re.compile(r"^STOP\s*\([^)]*\bfrom\s+([A-Za-z0-9._-]+)\):", re.IGNORECASE)
+_STOP_EXEMPT_TOOLS = frozenset({"post_message", "swarm_wait", "send_message", "SendMessage"})
+_GENERIC_WRITERS = frozenset({"operator", "agent", "user", "human"})
 
 
 def _stop_dir() -> Path:
@@ -81,7 +87,7 @@ def _default_state() -> dict[str, Any]:
     return {
         "offset": -1,
         "bg_starts": {},
-        "pending_cmds": [],
+        "pending_tools": [],
         "last_cmd": "",
         "claude_tool_starts": {},
         "cli_streaks": {},
@@ -109,8 +115,8 @@ def _save_state(sid_key: str, state: dict[str, Any]) -> None:
     d = _state_dir()
     try:
         d.mkdir(parents=True, exist_ok=True)
-        if len(state.get("pending_cmds") or []) > 32:
-            state["pending_cmds"] = state["pending_cmds"][-32:]
+        if len(state.get("pending_tools") or []) > 64:
+            state["pending_tools"] = state["pending_tools"][-64:]
         if len(state.get("bg_starts") or {}) > 64:
             keys = list(state["bg_starts"].keys())[-64:]
             state["bg_starts"] = {k: state["bg_starts"][k] for k in keys}
@@ -125,10 +131,24 @@ def _save_state(sid_key: str, state: dict[str, Any]) -> None:
         pass
 
 
-# ── Breaker 1: STOP-file mid-turn halt (~25L) ─────────────────────────────────
+# ── Breaker 1: STOP-file mid-turn halt ────────────────────────────────────────
 
-def check_stop_file(session_id: str, cwd: str) -> str | None:
-    """If `~/.claude/STOP/{session_id, session_id[:8], project_slug}` exists, return deny reason."""
+def check_stop_file(
+    session_id: str, cwd: str, *, tool_name: str = "", tool_args: dict[str, Any] | None = None
+) -> str | None:
+    """If `~/.claude/STOP/{session_id, session_id[:8], project_slug}` exists, return deny reason.
+
+    Exempts coordination/parking tools (`post_message`, `swarm_wait`, `send_message`, `SendMessage`),
+    single-segment `session-state-refresh.py --clear-stop <target>` commands, and the originating
+    writer session on project-level (non-session-targeted) STOP files to prevent self-deadlock.
+    """
+    if tool_name in _STOP_EXEMPT_TOOLS:
+        return None
+    if tool_name in ("run_command", "Bash") and isinstance(tool_args, dict):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if is_clear_stop_only_cmd(cmd):
+            return None
+
     stop_dir = _stop_dir()
     if not stop_dir.is_dir():
         return None
@@ -139,13 +159,17 @@ def check_stop_file(session_id: str, cwd: str) -> str | None:
     if not entries:
         return None
 
+    session_keys: set[str] = set()
     candidates: list[str] = []
+    safe_full = ""
     if session_id:
         safe_full = re.sub(r"[^a-zA-Z0-9._-]", "", session_id)[:64]
         if safe_full:
             candidates.append(safe_full)
+            session_keys.add(safe_full)
         if len(safe_full) >= 8 and safe_full[:8] not in candidates:
             candidates.append(safe_full[:8])
+            session_keys.add(safe_full[:8])
     if cwd:
         proj = resolve_project_slug(cwd)
         if proj and proj != "default" and proj not in candidates:
@@ -162,11 +186,22 @@ def check_stop_file(session_id: str, cwd: str) -> str | None:
             note = path.read_text(encoding="utf-8", errors="replace").strip()[:1000]
         except OSError:
             note = ""
+        # On project-level STOP files, do not self-deadlock the session that wrote it.
+        if key not in session_keys and safe_full and note:
+            mw = _STOP_WRITER_RE.match(note)
+            if mw:
+                writer = mw.group(1).strip()
+                if writer.lower() not in _GENERIC_WRITERS and (
+                    writer == safe_full or (len(safe_full) >= 8 and writer == safe_full[:8])
+                ):
+                    continue
         if not note:
             note = "STOP file present — halt work immediately and await operator instructions."
         return (
             f"BLOCKED: STOP circuit breaker ({path}): {note}\n"
-            "Halt immediately — do NOT invoke any further tools; report status to the operator/coordinator."
+            "Halt immediately — report status via post_message/reply and park (swarm_wait / end turn). "
+            f"To lift this STOP: `rm {path}` or "
+            f"`python3 ~/Projects/agent-infra/scripts/hooks/session-state-refresh.py --clear-stop {key}`."
         )
     return None
 
@@ -215,7 +250,15 @@ def _read_new_lines(transcript: Path, prev_offset: int) -> tuple[list[dict[str, 
     return objs, new_offset
 
 
+def _mark_all_clis_edited(state: dict[str, Any]) -> None:
+    edited = state.setdefault("cli_edited_since", {})
+    for c in TRACKED_CLIS:
+        edited[c] = True
+
+
 def _record_cli_result(cmd: str, exit_code: int, output: str, state: dict[str, Any]) -> None:
+    # Chains with >1 distinct tracked CLI (e.g. `git diff && cargo nextest`) are ambiguous:
+    # never misattribute a downstream failure to an upstream CLI.
     cli = extract_tracked_cli(cmd)
     if cli is None:
         return
@@ -227,10 +270,10 @@ def _record_cli_result(cmd: str, exit_code: int, output: str, state: dict[str, A
         return
     if cli == "git" and is_benign_git_predicate(cmd, exit_code) and not _GIT_FATAL_RE.search(output[:500]):
         return
-    if cli == "cargo" and edited.get("cargo") and not is_cli_usage_error(output):
-        # Normal edit -> cargo test/check cycle; do not escalate into a --help lockout.
-        streaks["cargo"] = 1
-        edited["cargo"] = False
+    if edited.get(cli) and not is_cli_usage_error(output):
+        # Normal edit -> test/land/commit fix cycle (non-usage error): hold streak at 1 instead of locking out.
+        streaks[cli] = 1
+        edited[cli] = False
         return
     streaks[cli] = int(streaks.get(cli) or 0) + 1
     edited[cli] = False
@@ -259,43 +302,52 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any]) -> None:
 
     if t == "PLANNER_RESPONSE":
         tcs = o.get("tool_calls")
-        if isinstance(tcs, list):
+        if isinstance(tcs, list) and tcs:
+            batch: list[list[str]] = []
             for tc in tcs:
                 if not isinstance(tc, dict):
                     continue
                 name = str(tc.get("name") or "")
                 args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                cmd = ""
                 if name == "run_command":
                     cmd = unquote_json_str(args.get("CommandLine") or args.get("toolSummary") or "")
                     state["last_cmd"] = cmd
-                    state["pending_cmds"].append(cmd)
-                    cli = extract_tracked_cli(cmd)
-                    if cli and is_cli_help_cmd(cmd, cli):
-                        state["cli_streaks"][cli] = 0
-                        state["cli_edited_since"][cli] = False
+                    for cli in extract_tracked_clis(cmd):
+                        if is_cli_help_cmd(cmd, cli):
+                            state["cli_streaks"][cli] = 0
+                            state["cli_edited_since"][cli] = False
                 elif name in ("write_file", "edit_file"):
-                    state["cli_edited_since"]["cargo"] = True
+                    _mark_all_clis_edited(state)
+                batch.append([name, cmd])
+            state["pending_tools"] = batch
         return
 
     if t == "GENERIC":
-        if "Tool is running as a background task" in c:
-            m = _BG_START_RE.search(c)
+        pending = state.get("pending_tools")
+        slot = pending.pop(0) if isinstance(pending, list) and pending else None
+        if slot is not None:
+            tool_name = str(slot[0] or "")
+            cmd = str(slot[1] or "")
+            if tool_name != "run_command":
+                return  # Never parse read_file / read_board / edit_file output as shell results.
+        else:
+            # Orphan GENERIC (no preceding PLANNER_RESPONSE, e.g. synthetic test or mid-turn attach).
+            cmd = str(state.get("last_cmd") or "")
+
+        head_lines = "\n".join(c.splitlines()[:3])
+        if "Tool is running as a background task" in head_lines:
+            m = _BG_START_RE.search(c[:500])
             if m:
                 tid = m.group(1)
                 raw_desc = (m.group(2) or "").strip()
                 desc = (raw_desc.splitlines() or [""])[0].strip()
-                cmd = state["pending_cmds"].pop(0) if state["pending_cmds"] else (desc or str(state.get("last_cmd") or ""))
-                state["bg_starts"][tid] = cmd
+                state["bg_starts"][tid] = cmd or desc
             return
         m_exit = _EXIT_CODE_RE.search(c[:800])
         if m_exit:
             code = int(m_exit.group(1))
-            cmd = state["pending_cmds"].pop(0) if state["pending_cmds"] else str(state.get("last_cmd") or "")
             _record_cli_result(cmd, code, c, state)
-            return
-        head_low = c[:300].lower()
-        if ("denied" in head_low or "blocked:" in head_low) and state["pending_cmds"]:
-            state["pending_cmds"].pop(0)
         return
 
     if t == "SYSTEM_MESSAGE" and "finished with result:" in c:
@@ -325,12 +377,12 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
                 tid = str(b.get("id") or "")
                 if tid:
                     state["claude_tool_starts"][tid] = cmd
-                cli = extract_tracked_cli(cmd)
-                if cli and is_cli_help_cmd(cmd, cli):
-                    state["cli_streaks"][cli] = 0
-                    state["cli_edited_since"][cli] = False
+                for cli in extract_tracked_clis(cmd):
+                    if is_cli_help_cmd(cmd, cli):
+                        state["cli_streaks"][cli] = 0
+                        state["cli_edited_since"][cli] = False
             elif name in ("Write", "Edit", "MultiEdit"):
-                state["cli_edited_since"]["cargo"] = True
+                _mark_all_clis_edited(state)
         return
 
     if t == "user":
@@ -382,6 +434,7 @@ def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
     if is_mid_session_attach:
         state["cli_streaks"] = {}
         state["cli_edited_since"] = {}
+        state["pending_tools"] = []
     return True
 
 
@@ -428,7 +481,7 @@ def evaluate(
     sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
 
     # 1. STOP-file mid-turn circuit breaker (unconditional; never opt-outable).
-    stop_reason = check_stop_file(sid, cwd)
+    stop_reason = check_stop_file(sid, cwd, tool_name=tool_name, tool_args=tool_args)
     if stop_reason:
         return stop_reason
 
@@ -484,8 +537,8 @@ def evaluate(
         if existed and state.get("last_poll") is not None:
             state["last_poll"] = None
             dirty = True
-        if is_edit and (existed and int((state.get("cli_streaks") or {}).get("cargo") or 0) > 0):
-            state["cli_edited_since"]["cargo"] = True
+        if is_edit and existed and any(int(v or 0) > 0 for v in (state.get("cli_streaks") or {}).values()):
+            _mark_all_clis_edited(state)
             dirty = True
         if dirty:
             _save_state(sid_key, state)
@@ -493,14 +546,14 @@ def evaluate(
 
     # 3. 3-strike CLI `--help` circuit breaker on shell tools (`run_command` / `Bash`).
     cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-    cli = extract_tracked_cli(cmd)
+    clis = extract_tracked_clis(cmd)
     state, existed = _load_state(sid_key)
     dirty = False
     if state.get("last_poll") is not None:
         state["last_poll"] = None
         dirty = True
 
-    if cli is None:
+    if not clis:
         if dirty:
             _save_state(sid_key, state)
         return None
@@ -508,24 +561,26 @@ def evaluate(
     if _sync_transcript(transcript_path, state):
         dirty = True
 
-    if is_cli_help_cmd(cmd, cli):
-        if int((state.get("cli_streaks") or {}).get(cli) or 0) > 0 or dirty:
+    for cli in clis:
+        if is_cli_help_cmd(cmd, cli) and int((state.get("cli_streaks") or {}).get(cli) or 0) > 0:
             state["cli_streaks"][cli] = 0
             state["cli_edited_since"][cli] = False
-            _save_state(sid_key, state)
-        return None
+            dirty = True
 
-    streak = int((state.get("cli_streaks") or {}).get(cli) or 0)
     if dirty:
         _save_state(sid_key, state)
 
-    if streak >= CLI_ERR_STRIKE_LIMIT:
-        hint = CLI_HELP_HINTS.get(cli, f"{cli} --help")
-        return (
-            f"BLOCKED: 3-strike CLI circuit breaker — '{cli}' failed {streak} consecutive times. "
-            f"Stop guessing flags or retrying blindly: run `{hint}` (or `{cli} <subcommand> --help`) "
-            f"first to verify the exact interface; running --help unlocks '{cli}'."
-        )
+    for cli in clis:
+        if is_cli_help_cmd(cmd, cli):
+            continue
+        streak = int((state.get("cli_streaks") or {}).get(cli) or 0)
+        if streak >= CLI_ERR_STRIKE_LIMIT:
+            hint = CLI_HELP_HINTS.get(cli, f"{cli} --help")
+            return (
+                f"BLOCKED: 3-strike CLI circuit breaker — '{cli}' failed {streak} consecutive times. "
+                f"Stop guessing flags or retrying blindly: run `{hint}` (or `{cli} <subcommand> --help`) "
+                f"first to verify the exact interface; running --help unlocks '{cli}'."
+            )
     return None
 
 

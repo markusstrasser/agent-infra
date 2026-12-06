@@ -217,13 +217,70 @@ def _parse_segment_cli(tokens: list[str]) -> tuple[str, list[str]] | None:
     return None
 
 
-def extract_tracked_cli(cmd: str) -> str | None:
-    """Return the first tracked CLI executed in command position in `cmd`, else None."""
+def extract_tracked_clis(cmd: str) -> list[str]:
+    """Return unique tracked CLIs executed in command position in `cmd` (preserving order)."""
+    seen: list[str] = []
     for seg in _split_segments(cmd):
         parsed = _parse_segment_cli(seg)
-        if parsed is not None:
-            return parsed[0]
-    return None
+        if parsed is not None and parsed[0] not in seen:
+            seen.append(parsed[0])
+    return seen
+
+
+def extract_tracked_cli(cmd: str) -> str | None:
+    """Return the tracked CLI executed in `cmd` when unambiguous (single unique CLI), else None."""
+    clis = extract_tracked_clis(cmd)
+    return clis[0] if len(clis) == 1 else None
+
+
+def is_clear_stop_only_cmd(cmd: str) -> bool:
+    """True iff `cmd` is a single-segment `session-state-refresh.py --clear-stop <target>` call."""
+    segs = _split_segments(cmd)
+    if len(segs) != 1:
+        return False
+    tokens = segs[0]
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if _ENV_ASSIGN_RE.match(tok) or os.path.basename(tok) in _SIMPLE_WRAPPERS:
+            i += 1
+            continue
+        break
+    if i >= n:
+        return False
+    base = os.path.basename(tokens[i])
+    if base == "uv" and i + 1 < n and tokens[i + 1] == "run":
+        i += 2
+        while i < n and tokens[i].startswith("-"):
+            flag = tokens[i]
+            if flag == "--":
+                i += 1
+                break
+            i += 2 if (flag in _UV_VALUE_FLAGS and "=" not in flag and i + 1 < n) else 1
+        if i >= n:
+            return False
+        base = os.path.basename(tokens[i])
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", base):
+        i += 1
+        while i < n and tokens[i].startswith("-"):
+            opt = tokens[i]
+            if opt in ("-c", "-m"):
+                return False
+            i += 2 if (opt in _PY_VALUE_FLAGS and i + 1 < n) else 1
+        if i >= n:
+            return False
+    if os.path.basename(tokens[i]) != "session-state-refresh.py":
+        return False
+    rest = tokens[i + 1 :]
+    if "--post" in rest or "--stop" in rest:
+        return False
+    for idx, arg in enumerate(rest):
+        if arg == "--clear-stop" and idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
+            return True
+        if arg.startswith("--clear-stop=") and len(arg) > len("--clear-stop="):
+            return True
+    return False
 
 
 def _args_request_help(cli: str, args: list[str]) -> bool:

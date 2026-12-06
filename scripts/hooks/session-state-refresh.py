@@ -262,14 +262,14 @@ def _read_mission_state(root: Path | None) -> tuple[str, float]:
     if not protected_lines:
         notice = (
             f"[... truncated ({raw_bytes} bytes, {len(lines)} lines); "
-            f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines]"
+            f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines (hard cap {MISSION_MAX_LINES})]"
         )
         head = _fit_lines(body_lines, MISSION_MAX_CHARS - len(notice) - 1, max(1, MISSION_MAX_LINES - 1))
         return (f"{head}\n{notice}" if head else notice), mtime
 
     notice = (
         f"[... middle truncated ({raw_bytes} bytes, {len(lines)} lines); "
-        f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines]"
+        f"keep .claude/mission-state.md <={MISSION_MAX_CHARS} chars / <=40 lines (hard cap {MISSION_MAX_LINES})]"
     )
     tail_budget = MISSION_MAX_CHARS - len(notice) - 2
     protected_text = "\n".join(protected_lines).strip()

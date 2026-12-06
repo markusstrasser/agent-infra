@@ -57,12 +57,12 @@ GRIND_COOLDOWN_S = 20 * 60.0
 INITIAL_TAIL_BYTES = 131_072
 
 _BG_START_RE = re.compile(
-    r"Tool is running as a background task with task id:\s*(\S+)(?:\s+Task Description:\s*(.*))?",
+    r"Tool is running as a background task with task id:\s*([A-Za-z0-9._/-]+)(?:\s+Task Description:\s*(.*))?",
     re.DOTALL,
 )
 _BG_DONE_RE = re.compile(r'Task id "([^"]+)" finished with result:')
 _MSG_TS_RE = re.compile(r"timestamp=(\S+)")
-_EXIT_CODE_RE = re.compile(r"Command exited with code (\d+)")
+_EXIT_CODE_RE = re.compile(r"^Command exited with code (\d+)\.?\s*$", re.MULTILINE)
 
 # Local harness tools whose slowness (>2-3 min) is a defect in our own test/build/gate loop.
 _LOCAL_HARNESS_RE = re.compile(
@@ -152,6 +152,7 @@ def _default_state() -> dict[str, Any]:
     return {
         "offset": -1,
         "bg_starts": {},
+        "pending_tools": [],
         "claude_tool_starts": {},
         "last_cmd": "",
         "slow_counts": {},
@@ -185,6 +186,8 @@ def _save_state(sid8: str, state: dict[str, Any]) -> None:
         # Bound maps so state files stay tiny across multi-day sessions.
         if len(state.get("flaky_seen") or []) > 100:
             state["flaky_seen"] = state["flaky_seen"][-100:]
+        if len(state.get("pending_tools") or []) > 64:
+            state["pending_tools"] = state["pending_tools"][-64:]
         if len(state.get("bg_starts") or {}) > 64:
             items = sorted(state["bg_starts"].items(), key=lambda kv: kv[1][0])[-64:]
             state["bg_starts"] = dict(items)
@@ -341,29 +344,46 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
         tcs = o.get("tool_calls")
         if isinstance(tcs, list) and tcs:
             _record_tool_burst(len(tcs), state, now_ts, alarms)
+            batch: list[list[str]] = []
             for tc in tcs:
-                if isinstance(tc, dict) and tc.get("name") == "run_command":
+                if not isinstance(tc, dict):
+                    continue
+                name = str(tc.get("name") or "")
+                cmd = ""
+                if name == "run_command":
                     args = tc.get("args")
                     if isinstance(args, dict):
                         cmd = unquote_json_str(args.get("CommandLine") or args.get("toolSummary") or "")
                         state["last_cmd"] = cmd
                         if _COMMIT_CMD_RE.search(cmd):
                             state["tool_burst"] = 0
+                batch.append([name, cmd])
+            state["pending_tools"] = batch
         return
 
     if t == "GENERIC":
-        if "Tool is running as a background task" in c:
-            m = _BG_START_RE.search(c)
+        pending = state.get("pending_tools")
+        slot = pending.pop(0) if isinstance(pending, list) and pending else None
+        if slot is not None:
+            tool_name = str(slot[0] or "")
+            cmd = str(slot[1] or "")
+            if tool_name != "run_command":
+                return  # Ignore read_file / read_board / edit_file output; not a shell result.
+        else:
+            cmd = str(state.get("last_cmd") or "")
+
+        head_lines = "\n".join(c.splitlines()[:3])
+        if "Tool is running as a background task" in head_lines:
+            m = _BG_START_RE.search(c[:500])
             if m:
                 tid = m.group(1)
                 raw_desc = (m.group(2) or "").strip()
-                desc = (raw_desc.splitlines() or [""])[0].strip() or str(state.get("last_cmd") or "")
+                desc = (raw_desc.splitlines() or [""])[0].strip() or cmd
                 state["bg_starts"][tid] = [ts, desc]
             return
         m_exit = _EXIT_CODE_RE.search(c[:800])
         if m_exit:
             code = int(m_exit.group(1))
-            cmd = str(state.get("last_cmd") or "")
             _record_exit_code(code, state, now_ts, alarms, cmd=cmd)
             _maybe_flaky_alarm(cmd, c, state, alarms)
         return
@@ -479,6 +499,7 @@ def handle_payload(
         alarms.clear()
         state["tool_burst"] = 0
         state["err_streak"] = 0
+        state["pending_tools"] = []
 
     _save_state(sid8, state)
     if not alarms:
