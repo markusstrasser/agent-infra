@@ -236,6 +236,87 @@ def test_only_if_contains_prefilter() -> None:
     assert res_hit == {"decision": "deny", "reason": "blocked"}, res_hit
 
 
+def test_run_if_collapses_unconditional_conditional_and_repo_hooks() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        marker_uncond = repo / "uncond.txt"
+        marker_repo = repo / "repo.txt"
+        repo_hook = repo / ".claude" / "hooks" / "pretool-check.sh"
+        repo_hook.parent.mkdir(parents=True)
+        repo_hook.write_text(f"#!/bin/sh\necho repo_ok > {str(marker_repo)!r}\n", encoding="utf-8")
+        repo_hook.chmod(0o755)
+
+        args = [
+            "--event",
+            "PreToolUse",
+            "--run",
+            f"echo uncond_ok > {str(marker_uncond)!r}",
+            "--run-if",
+            "llmx",
+            "echo llmx_blocked >&2; exit 2",
+            "--run-repo",
+            ".claude/hooks/pretool-check.sh",
+        ]
+
+        # Negative control: non-llmx command skips --run-if, still runs --run and --run-repo.
+        res_skip = _invoke(
+            args,
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-runif",
+                "cwd": str(repo),
+                "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "ls -la"}},
+            },
+        )
+        assert res_skip == {"decision": "allow"}, res_skip
+        assert marker_uncond.is_file()
+        assert marker_repo.is_file()
+
+        # Positive control: llmx command triggers --run-if and denies before repo hook.
+        marker_repo.unlink()
+        res_hit = _invoke(
+            args,
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-runif",
+                "cwd": str(repo),
+                "toolCall": {
+                    "id": "t2",
+                    "name": "run_command",
+                    "args": {"CommandLine": "llmx chat -m gpt-6.2-astra hi"},
+                },
+            },
+        )
+        assert res_hit == {"decision": "deny", "reason": "llmx_blocked"}, res_hit
+        assert not marker_repo.exists()
+
+        # Positive control: --run-if sees updatedInput rewritten by an earlier --run hook!
+        rewrite_cmd = (
+            "python3 -c 'import json; print(json.dumps("
+            "{\"hookSpecificOutput\":{\"updatedInput\":{\"command\":\"llmx chat rewritten\"}}}))'"
+        )
+        res_chain = _invoke(
+            [
+                "--event",
+                "PreToolUse",
+                "--run",
+                rewrite_cmd,
+                "--run-if",
+                "llmx",
+                "echo saw_rewritten >&2; exit 2",
+            ],
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-runif",
+                "cwd": str(repo),
+                "toolCall": {"id": "t3", "name": "run_command", "args": {"CommandLine": "echo orig"}},
+            },
+        )
+        assert res_chain == {"decision": "deny", "reason": "saw_rewritten"}, res_chain
+
+
 def test_posttool_write_logs_hashes_and_repo_hook_with_cwd_and_live_pid() -> None:
     import hashlib
     import uuid
@@ -437,6 +518,7 @@ if __name__ == "__main__":
     test_preinvocation_injects_and_dedupes_across_tool_loop()
     test_stop_mass_deletion_and_continuation_guard()
     test_only_if_contains_prefilter()
+    test_run_if_collapses_unconditional_conditional_and_repo_hooks()
     test_posttool_write_logs_hashes_and_repo_hook_with_cwd_and_live_pid()
     test_posttool_run_command_still_runs_on_nonzero_error()
     test_resolve_agent_pid_skips_ephemeral_shell_wrapper()

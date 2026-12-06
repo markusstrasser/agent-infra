@@ -381,17 +381,19 @@ def handle(
     commands: list[str],
     payload: dict[str, Any],
     *,
+    conditional_commands: list[tuple[str, str]] | None = None,
     repo_hooks: list[str] | None = None,
     only_if_contains: str = "",
     timeout_s: float = 10.0,
 ) -> dict[str, Any]:
+    conditional_list = [(str(sub), str(cmd)) for sub, cmd in (conditional_commands or []) if cmd]
     repo_hook_list = list(repo_hooks or [])
-    if not commands and not repo_hook_list:
+    if not commands and not conditional_list and not repo_hook_list:
         return {"decision": "allow"} if event == "PreToolUse" else {}
 
     if event == "PreInvocation":
         cmd_sig = hashlib.sha256(
-            "\0".join([*commands, *repo_hook_list]).encode("utf-8")
+            "\0".join([*commands, *(f"{s}:{c}" for s, c in conditional_list), *repo_hook_list]).encode("utf-8")
         ).hexdigest()
         if _dedupe_pre_invocation(
             str(payload.get("conversationId") or ""),
@@ -424,20 +426,28 @@ def handle(
     default_cwd = str(claude_env.get("cwd") or "")
     if not (default_cwd and os.path.isdir(default_cwd)):
         default_cwd = None
-    commands_with_cwd: list[tuple[str, str | None]] = [(cmd, default_cwd) for cmd in commands]
+    steps: list[tuple[str, str | None, str]] = [(cmd, default_cwd, "") for cmd in commands]
+    for req_substr, cmd in conditional_list:
+        steps.append((cmd, default_cwd, req_substr))
     for rel_hook in repo_hook_list:
         resolved = _resolve_repo_hook(rel_hook, claude_env, raw_tool_name)
         if resolved is not None:
-            commands_with_cwd.append(resolved)
+            steps.append((resolved[0], resolved[1], ""))
 
-    if not commands_with_cwd:
+    if not steps:
         return {"decision": "allow"} if event == "PreToolUse" else {}
 
-    agent_pid = _resolve_agent_pid()
+    agent_pid: int | None = None
     advisories: list[str] = []
     overwrite: dict[str, Any] = {}
 
-    for cmd, run_cwd in commands_with_cwd:
+    for cmd, run_cwd, req_substr in steps:
+        if req_substr and event == "PreToolUse":
+            haystack = json.dumps(claude_env.get("tool_input") or {}, ensure_ascii=False).lower()
+            if req_substr.lower() not in haystack:
+                continue
+        if agent_pid is None:
+            agent_pid = _resolve_agent_pid()
         rc, stdout, stderr = _run_hook(
             cmd,
             claude_env,
@@ -520,6 +530,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Claude-dialect hook command to run (may be repeated).",
     )
     parser.add_argument(
+        "--run-if",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("SUBSTR", "CMD"),
+        help="For PreToolUse: run CMD only when SUBSTR appears in translated tool_input (may be repeated).",
+    )
+    parser.add_argument(
         "--run-repo",
         action="append",
         default=[],
@@ -547,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
             event,
             args.run,
             payload,
+            conditional_commands=[(s, c) for s, c in args.run_if],
             repo_hooks=args.run_repo,
             only_if_contains=args.only_if_contains,
             timeout_s=args.timeout,
