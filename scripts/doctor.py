@@ -1539,6 +1539,112 @@ def check_cross_harness_shell_env() -> list[Check]:
     return checks
 
 
+def _parse_simple_gitconfig(path: Path) -> list[tuple[str, str, str]]:
+    """Parse `(section, key, value)` entries from a small gitconfig file."""
+    entries: list[tuple[str, str, str]] = []
+    section = ""
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        m_sec = re.match(r'^\[([A-Za-z0-9_.-]+)(?:\s+"([^"]*)")?\]$', line)
+        if m_sec:
+            sec = m_sec.group(1).lower()
+            sub = m_sec.group(2)
+            section = f"{sec}.{sub}" if sub is not None else sec
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            # Strip inline comments only outside quotes (simple gitconfig values here).
+            v_clean = v.strip()
+            if not (v_clean.startswith('"') and v_clean.endswith('"')):
+                v_clean = re.split(r"\s+[#;]", v_clean, maxsplit=1)[0].strip()
+            entries.append((section, k.strip().lower(), v_clean))
+    return entries
+
+
+def check_agent_gitconfig(home: Path | None = None) -> list[Check]:
+    """Verify agent-env.gitconfig exists and human/agent gitconfigs have not drifted.
+
+    Claude settings.json and Codex config.toml set GIT_CONFIG_GLOBAL unconditionally to
+    ~/.claude/agent-env.gitconfig. If missing, git falls back to empty global config
+    (commits fail). Meanwhile `git config --global` in human or agent shells appends
+    only to whichever file is active, silently splitting config unless caught.
+    """
+    h = home or Path.home()
+    agent_cfg = h / ".claude" / "agent-env.gitconfig"
+    common_cfg = h / ".gitconfig.common"
+    human_cfg = h / ".gitconfig"
+    codex_cfg = h / ".codex" / "config.toml"
+    checks: list[Check] = []
+
+    c_exist = Check("global:agent-gitconfig-files", "global")
+    missing: list[str] = []
+    for label, p in (
+        ("~/.claude/agent-env.gitconfig", agent_cfg),
+        ("~/.gitconfig.common", common_cfg),
+        ("~/.gitconfig", human_cfg),
+    ):
+        try:
+            if not p.is_file() or p.stat().st_size == 0:
+                missing.append(label)
+        except OSError:
+            missing.append(label)
+    if missing:
+        checks.append(c_exist.fail(f"missing/empty: {', '.join(missing)} (GIT_CONFIG_GLOBAL will break git commits)"))
+        return checks
+    checks.append(c_exist.ok("agent-env.gitconfig, .gitconfig.common, and .gitconfig present"))
+
+    c_drift = Check("global:agent-gitconfig-drift", "global")
+    drift: list[str] = []
+    human_entries = _parse_simple_gitconfig(human_cfg)
+    has_human_include = False
+    for sec, key, val in human_entries:
+        full = f"{sec}.{key}"
+        if full == "include.path" and val.endswith(".gitconfig.common"):
+            has_human_include = True
+        elif full == "diff.external" and val == "difft":
+            continue
+        else:
+            drift.append(f"~/.gitconfig:{full}={val}")
+    if not has_human_include:
+        drift.append("~/.gitconfig missing [include] path = ~/.gitconfig.common")
+
+    agent_entries = _parse_simple_gitconfig(agent_cfg)
+    has_agent_include = False
+    for sec, key, val in agent_entries:
+        full = f"{sec}.{key}"
+        if full == "include.path" and val.endswith(".gitconfig.common"):
+            has_agent_include = True
+        elif full == "core.pager" and val == "cat":
+            continue
+        else:
+            drift.append(f"agent-env.gitconfig:{full}={val}")
+    if not has_agent_include:
+        drift.append("agent-env.gitconfig missing [include] path = ~/.gitconfig.common")
+
+    if drift:
+        checks.append(
+            c_drift.warn(
+                f"drift detected ({'; '.join(drift[:4])}"
+                + ("…" if len(drift) > 4 else "")
+                + ") — move shared keys into ~/.gitconfig.common"
+            )
+        )
+    else:
+        checks.append(c_drift.ok("~/.gitconfig (include+difft) and agent-env.gitconfig (include+cat) clean"))
+
+    if codex_cfg.is_file():
+        c_cx = Check("global:codex-shell-env-gitconfig", "global")
+        txt = codex_cfg.read_text(encoding="utf-8", errors="replace")
+        if "GIT_CONFIG_GLOBAL" in txt and "agent-env.gitconfig" in txt:
+            checks.append(c_cx.ok("Codex shell_environment_policy.set pins GIT_CONFIG_GLOBAL"))
+        else:
+            checks.append(c_cx.warn("~/.codex/config.toml missing GIT_CONFIG_GLOBAL in [shell_environment_policy.set]"))
+
+    return checks
+
+
 def check_autocompact_settings() -> list[Check]:
     """Catch silent vendor overwrites of ~/.claude/settings.json autoCompactWindow.
 
@@ -1605,6 +1711,7 @@ def run_all_checks(project_filter: str | None = None) -> list[Check]:
         all_checks.extend(check_approval_tiers())
         all_checks.extend(check_critique_routing_verdict())
         all_checks.extend(check_cross_harness_shell_env())
+        all_checks.extend(check_agent_gitconfig())
         all_checks.extend(check_autocompact_settings())
         all_checks.extend(check_context_load_size(CLAUDE_DIR / "rules", "global",
                                                   Path.home() / "Projects" / "skills"))
