@@ -547,6 +547,10 @@ def test_sentinel_read_polling_breaker_blocks_unchanged_and_allows_source_and_ch
     blocked_rate = call_cl("Read", {"file_path": str(done_a)}, t0 + 90)  # 4th -> BLOCKED
     assert blocked_rate is not None
     assert "limit 3/5m" in blocked_rate
+    # Layer B on an EXISTING unchanged file MUST suggest stat-change wait, NOT `until [ -f ... ]`!
+    assert "stat -f %m:%z" in blocked_rate
+    assert "until [ -f" not in blocked_rate
+    assert "timeout=250000" in blocked_rate
 
     # Escape hatch: compact_boundary lazily resets Read poll state on would-block path (D8)
     _append(tr, {"type": "system", "subtype": "compact_boundary", "isSidechain": False})
@@ -1922,3 +1926,77 @@ def test_lldb_hard_block_and_bare_arena_cargo_advisory(monkeypatch, tmp_path: Pa
     out_cargo = json.loads(p_cargo.stdout)
     assert out_cargo["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
     assert "LANE-CARGO ADVISORY:" in out_cargo["hookSpecificOutput"]["additionalContext"]
+
+
+def test_subagent_cli_breaker_syncs_from_subagent_transcript_not_parent(monkeypatch, tmp_path: Path):
+    """Positive control: subagent with agent_id syncs from its own isSidechain JSONL, isolated from parent."""
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_subagent_tr")
+    sid = "sess-parent-1234"
+    parent_tr = tmp_path / f"{sid}.jsonl"
+    sub_dir = tmp_path / sid / "subagents"
+    sub_dir.mkdir(parents=True)
+    sub_tr = sub_dir / "agent-subabc999.jsonl"
+
+    # Parent transcript has 3 consecutive git failures -> parent IS locked out.
+    for i in range(3):
+        tid = f"p-git-{i}"
+        _append(parent_tr, {
+            "type": "assistant",
+            "isSidechain": False,
+            "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"git badflag-{i}"}}]},
+        })
+        _append(parent_tr, {
+            "type": "user",
+            "isSidechain": False,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "Exit code 129\nusage: git"}]},
+        })
+
+    # Parent is blocked on 4th git attempt.
+    parent_deny = mod.evaluate(
+        {"session_id": sid, "cwd": str(tmp_path), "transcript_path": str(parent_tr),
+         "tool_name": "Bash", "tool_input": {"command": "git status"}},
+        dialect="claude",
+    )
+    assert parent_deny is not None and "3-strike" in parent_deny
+
+    # Subagent has NOT failed yet (its own transcript doesn't exist yet or is clean) -> MUST NOT inherit parent lockout!
+    sub_allow = mod.evaluate(
+        {"session_id": sid, "agent_id": "subabc999", "cwd": str(tmp_path), "transcript_path": str(parent_tr),
+         "tool_name": "Bash", "tool_input": {"command": "git status"}},
+        dialect="claude",
+    )
+    assert sub_allow is None
+
+    # Now subagent fails `modal` 3 times in its own subagent JSONL (where every line has isSidechain=True!).
+    for i in range(3):
+        tid = f"s-mod-{i}"
+        _append(sub_tr, {
+            "type": "assistant",
+            "isSidechain": True,
+            "agentId": "subabc999",
+            "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"modal nope-{i}"}}]},
+        })
+        _append(sub_tr, {
+            "type": "user",
+            "isSidechain": True,
+            "agentId": "subabc999",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "Exit code 2\nNo such command"}]},
+        })
+
+    # Subagent's 4th modal attempt IS blocked by its own 3-strike history!
+    sub_deny = mod.evaluate(
+        {"session_id": sid, "agent_id": "subabc999", "cwd": str(tmp_path), "transcript_path": str(parent_tr),
+         "tool_name": "Bash", "tool_input": {"command": "modal nope-3"}},
+        dialect="claude",
+    )
+    assert sub_deny is not None and "modal" in sub_deny
+
+    # Parent's modal is completely unaffected by the subagent's failures!
+    parent_modal = mod.evaluate(
+        {"session_id": sid, "cwd": str(tmp_path), "transcript_path": str(parent_tr),
+         "tool_name": "Bash", "tool_input": {"command": "modal app list"}},
+        dialect="claude",
+    )
+    assert parent_modal is None
+

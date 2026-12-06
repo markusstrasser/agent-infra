@@ -413,8 +413,10 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any]) -> None:
             _record_cli_result(cmd, int(m_exit.group(1)), c, state)
 
 
-def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
-    if o.get("isSidechain"):
+def _process_claude_event(
+    o: dict[str, Any], state: dict[str, Any], *, allow_sidechain: bool = False
+) -> None:
+    if o.get("isSidechain") and not allow_sidechain:
         return
     t = o.get("type")
     if t == "system":
@@ -484,7 +486,37 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
             state["read_poll_ts"] = {}
 
 
-def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
+def _resolve_effective_transcript(
+    transcript_path: str, agent_id: str, *, agent_transcript_path: str = ""
+) -> tuple[str, bool]:
+    """Return `(effective_transcript_path, allow_sidechain)` for main vs subagent hooks.
+
+    Claude Code passes the parent session's `transcript_path` even for subagent PreToolUse
+    calls (`agent_id` set). Syncing the parent transcript into a subagent's breaker state
+    makes the subagent blind to its own CLI exit codes and inherit parent failures.
+    Subagent JSONLs live under `<session_dir>/subagents/agent-<agent_id>.jsonl` and mark
+    every event `isSidechain: true`, so we resolve that file and allow sidechain events.
+    """
+    if not agent_id:
+        return transcript_path, False
+    if agent_transcript_path:
+        return agent_transcript_path, True
+    if transcript_path:
+        tp = Path(transcript_path)
+        clean_aid = agent_id[6:] if agent_id.startswith("agent-") else agent_id
+        for cand in (
+            tp.parent / tp.stem / "subagents" / f"agent-{clean_aid}.jsonl",
+            tp.parent / tp.stem / f"agent-{clean_aid}.jsonl",
+        ):
+            if cand.is_file():
+                return str(cand), True
+    # Subagent transcript not created yet: stay isolated rather than syncing parent's transcript.
+    return "", True
+
+
+def _sync_transcript(
+    transcript_path: str, state: dict[str, Any], *, allow_sidechain: bool = False
+) -> bool:
     if not transcript_path:
         return False
     transcript = Path(transcript_path)
@@ -499,7 +531,7 @@ def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
         if ot in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
             _process_agy_event(o, state)
         elif ot in ("assistant", "user", "system"):
-            _process_claude_event(o, state)
+            _process_claude_event(o, state, allow_sidechain=allow_sidechain)
     if is_mid_session_attach:
         state["cli_streaks"] = {}
         state["cli_edited_since"] = {}
@@ -653,6 +685,17 @@ def _maybe_scratch_bypass(tool_name: str, tool_args: dict[str, Any]) -> bool:
     return False
 
 
+def _read_poll_wait_hint(resolved: Path, fp: str) -> str:
+    """Build a blocking wait command matching whether the sentinel is missing or unchanged."""
+    qpath = shlex.quote(str(resolved))
+    if fp == "ENOENT":
+        return f"timeout 240 bash -c 'until [ -f {qpath} ]; do sleep 15; done'"
+    return (
+        f"timeout 240 bash -c 'old=$(stat -f %m:%z {qpath} 2>/dev/null); "
+        f'while [ "$(stat -f %m:%z {qpath} 2>/dev/null)" = "$old" ]; do sleep 15; done\''
+    )
+
+
 def _evaluate_deny(
     sid: str,
     cwd: str,
@@ -663,6 +706,7 @@ def _evaluate_deny(
     now_ts: float,
     *,
     agent_id: str = "",
+    agent_transcript_path: str = "",
 ) -> str | None:
     """Run all hard-deny circuit breakers and return a BLOCKED reason string, or None."""
     # 1. STOP-file mid-turn circuit breaker (unconditional; never opt-outable).
@@ -694,8 +738,11 @@ def _evaluate_deny(
         return None
 
     sid_key = sid or (Path(transcript_path).stem if transcript_path else "") or "default"
-    # Isolate concurrent subagents that share a parent session_id (D7).
+    # Isolate concurrent subagents that share a parent session_id (D7) and sync from their own transcript.
     poll_sid_key = f"{sid_key[:20]}-{agent_id[:10]}" if agent_id else sid_key
+    eff_transcript, allow_sidechain = _resolve_effective_transcript(
+        transcript_path, agent_id, agent_transcript_path=agent_transcript_path
+    )
 
     # 3. Polling circuit breaker (`manage_task(Action="status")`):
     #    (a) consecutive / round-robin / wait-interleaved repeat on same TaskId within 90s;
@@ -719,7 +766,7 @@ def _evaluate_deny(
             if prev_ts is not None:
                 elapsed = now_ts - float(prev_ts or 0.0)
                 if 0.0 <= elapsed <= POLL_WINDOW_S:
-                    if _sync_transcript(transcript_path, state) and not (state.get("poll_streak_tasks") or {}):
+                    if _sync_transcript(eff_transcript, state, allow_sidechain=allow_sidechain) and not (state.get("poll_streak_tasks") or {}):
                         streak = state.setdefault("poll_streak_tasks", {})
                         rate_map = state.setdefault("task_poll_ts", {})
                     else:
@@ -739,7 +786,7 @@ def _evaluate_deny(
                 if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
             ]
             if len(recent) >= POLL_RATE_MAX:
-                if _sync_transcript(transcript_path, state):
+                if _sync_transcript(eff_transcript, state, allow_sidechain=allow_sidechain):
                     rate_map = state.setdefault("task_poll_ts", {})
                     streak = state.setdefault("poll_streak_tasks", {})
                     recent = [
@@ -813,22 +860,18 @@ def _evaluate_deny(
                 if isinstance(prev_streak, dict):
                     elapsed = now_ts - float(prev_streak.get("ts") or 0.0)
                     if 0.0 <= elapsed <= POLL_WINDOW_S:
-                        if _sync_transcript(transcript_path, state) and not (state.get("read_poll_streak") or {}):
+                        if _sync_transcript(eff_transcript, state, allow_sidechain=allow_sidechain) and not (state.get("read_poll_streak") or {}):
                             r_streak = state.setdefault("read_poll_streak", {})
                             r_rate = state.setdefault("read_poll_ts", {})
                             prev_rate = r_rate.get(rkey)
                         else:
-                            qpath = shlex.quote(str(resolved))
-                            wait_hint = (
-                                f"timeout 240 bash -c 'until [ -f {qpath} ]; do sleep 15; done'"
-                                if fp == "ENOENT"
-                                else f"timeout 240 bash -c 'old=$(stat -f %m:%z {qpath} 2>/dev/null); while [ \"$(stat -f %m:%z {qpath} 2>/dev/null)\" = \"$old\" ]; do sleep 15; done'"
-                            )
+                            wait_hint = _read_poll_wait_hint(resolved, fp)
                             return (
                                 f"BLOCKED: Read polling circuit breaker — '{resolved.name}' is {status_note} "
                                 f"({elapsed:.0f}s after previous identical Read; window {int(POLL_WINDOW_S)}s). "
                                 f"Stop polling status/sentinel files with Read: use Monitor or one blocking wait "
-                                f"(`{wait_hint}`) before re-reading; checkpoint and hand off only for waits >30 min."
+                                f"(`{wait_hint}`, with Bash timeout=250000) before re-reading; "
+                                "checkpoint and hand off only for waits >30 min."
                             )
 
                 # Layer B: sliding-window cap (max 3 unchanged Reads / 5 min even with intervening work).
@@ -838,7 +881,7 @@ def _evaluate_deny(
                     if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
                 ]
                 if len(recent_r) >= POLL_RATE_MAX:
-                    if _sync_transcript(transcript_path, state):
+                    if _sync_transcript(eff_transcript, state, allow_sidechain=allow_sidechain):
                         r_streak = state.setdefault("read_poll_streak", {})
                         r_rate = state.setdefault("read_poll_ts", {})
                         prev_rate = r_rate.get(rkey)
@@ -848,12 +891,12 @@ def _evaluate_deny(
                             if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
                         ]
                     if len(recent_r) >= POLL_RATE_MAX:
-                        qpath = shlex.quote(str(resolved))
+                        wait_hint = _read_poll_wait_hint(resolved, fp)
                         return (
                             f"BLOCKED: Read polling circuit breaker — '{resolved.name}' ({status_note}) "
                             f"already Read {len(recent_r)} times unchanged in the last {int(POLL_RATE_WINDOW_S)}s "
                             f"(limit {POLL_RATE_MAX}/5m). Stop polling with Read: use Monitor or one blocking wait "
-                            f"(`timeout 240 bash -c 'until [ -f {qpath} ]; do sleep 15; done'`) instead; "
+                            f"(`{wait_hint}`, with Bash timeout=250000) instead; "
                             "checkpoint and hand off only for waits >30 min."
                         )
 
@@ -914,7 +957,7 @@ def _evaluate_deny(
             _save_state(poll_sid_key, state)
         return None
 
-    if _sync_transcript(transcript_path, state):
+    if _sync_transcript(eff_transcript, state, allow_sidechain=allow_sidechain):
         dirty = True
 
     for cli in clis:
@@ -951,9 +994,18 @@ def evaluate_decision(
     sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
     workspace_cwd = _extract_workspace_cwd(payload)
     agent_id = str(payload.get("agent_id") or "")
+    agent_transcript_path = str(payload.get("agent_transcript_path") or "")
 
     deny_reason = _evaluate_deny(
-        sid, cwd, workspace_cwd, transcript_path, tool_name, tool_args, now_ts, agent_id=agent_id
+        sid,
+        cwd,
+        workspace_cwd,
+        transcript_path,
+        tool_name,
+        tool_args,
+        now_ts,
+        agent_id=agent_id,
+        agent_transcript_path=agent_transcript_path,
     )
     if deny_reason:
         return deny_reason, None
