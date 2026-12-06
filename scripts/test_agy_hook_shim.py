@@ -21,6 +21,8 @@ def _invoke(
     env_extra: dict[str, str] | None = None,
 ) -> dict:
     env = os.environ.copy()
+    env.setdefault("HOOK_TRIGGER_LOG", os.devnull)
+    env.setdefault("RESEARCH_SKILL_GATE_SHADOW_LOG", os.devnull)
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
@@ -72,6 +74,39 @@ def test_pretool_bash_dispatch_blocks_and_rewrites() -> None:
         },
     )
     assert res_ok["decision"] == "allow", res_ok
+
+
+def test_invoke_isolates_trigger_log_from_live_home() -> None:
+    bash_dispatch = SKILLS_HOOKS / "pretool-bash-dispatch.py"
+    if not bash_dispatch.exists():
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_home = Path(tmp) / "home"
+        live_log = fake_home / ".claude" / "hook-triggers.jsonl"
+        live_log.parent.mkdir(parents=True)
+        # Even when HOME points at fake_home and HOOK_TRIGGER_LOG is unset in parent env,
+        # _invoke must default HOOK_TRIGGER_LOG to os.devnull so fixtures never touch live_log.
+        prev = os.environ.pop("HOOK_TRIGGER_LOG", None)
+        try:
+            res = _invoke(
+                ["--event", "PreToolUse", "--run", f"python3 {bash_dispatch}"],
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-iso",
+                    "cwd": "/tmp",
+                    "toolCall": {
+                        "id": "t-iso",
+                        "name": "run_command",
+                        "args": {"CommandLine": "git add -A"},
+                    },
+                },
+                env_extra={"HOME": str(fake_home)},
+            )
+        finally:
+            if prev is not None:
+                os.environ["HOOK_TRIGGER_LOG"] = prev
+        assert res["decision"] == "deny", res
+        assert not live_log.exists(), "test fixture leaked into fake HOME hook-triggers.jsonl"
 
 
 def test_pretool_secret_read_guard() -> None:

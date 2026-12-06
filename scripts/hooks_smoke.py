@@ -315,6 +315,8 @@ def run_hook(
             "CLAUDE_SESSION_ID": SESSION_ID,
             "CODEX_HOOK_COMPAT_SMOKE": "1",  # existing opt-out convention in hooks
             "CLAUDE_HOOK_SMOKE": "1",
+            "HOOK_TRIGGER_LOG": str(tmp / "hook-triggers.jsonl"),
+            "RESEARCH_SKILL_GATE_SHADOW_LOG": str(tmp / "research-skill-gate-shadow.jsonl"),
             "SPIN_STATE_OVERRIDE": str(tmp / "spinning-state"),
             # Sandbox $HOME-relative state writes; keep tool caches real so
             # uvx/uv-run hooks don't re-resolve environments per smoke run.

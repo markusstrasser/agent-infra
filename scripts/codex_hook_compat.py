@@ -211,6 +211,8 @@ def run_hook(repo: str, root: Path, hook: HookRef, timeout: float) -> HookResult
                 "CLAUDE_TOOL_NAME": tool_name,
                 "CLAUDE_HOOK_EVENT": hook.event,
                 "CODEX_HOOK_COMPAT_SMOKE": "1",
+                "HOOK_TRIGGER_LOG": str(tmp_root / "hook-triggers.jsonl"),
+                "RESEARCH_SKILL_GATE_SHADOW_LOG": str(tmp_root / "research-skill-gate-shadow.jsonl"),
                 # Stateful loop/circuit hooks must not share production session
                 # counters during compatibility smoke tests.
                 "SPIN_STATE_OVERRIDE": str(tmp_root / "spinning-state"),
