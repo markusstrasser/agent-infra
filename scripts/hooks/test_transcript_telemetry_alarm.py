@@ -280,3 +280,84 @@ def test_read_file_generic_outputs_do_not_trigger_error_streak_or_fake_bg_start(
     state = mod._load_state("r1")
     assert state["err_streak"] == 0
     assert state["bg_starts"] == {}
+
+
+def test_context_budget_300k_alarm_cooldown_compaction_reset_and_claude_dialect(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "ctx_agy.jsonl"
+    now = 1_800_000_000.0
+
+    # Negative control: 299K total context (input + cache_read) stays silent
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T10:00:00Z",
+        "input_tokens": 9_000,
+        "cache_read_tokens": 290_000,
+    })
+    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
+
+    # Positive control: crossing 300K triggers CONTEXT BUDGET ALARM
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T10:01:00Z",
+        "input_tokens": 12_000,
+        "cache_read_tokens": 300_000,
+    })
+    out = mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 60)
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "CONTEXT BUDGET ALARM (312K tokens >= 300K)" in msg
+    assert "/compact" in msg
+
+    # Cooldown control: another >300K turn 5 min later (<20 min cooldown) stays silent
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T10:06:00Z",
+        "input_tokens": 10_000,
+        "cache_read_tokens": 325_000,
+    })
+    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 360) == {}
+
+    # Compaction reset: dropping below 240K resets cooldown so a later >300K climb warns immediately
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T10:07:00Z",
+        "input_tokens": 5_000,
+        "cache_read_tokens": 95_000,
+    })
+    assert mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 420) == {}
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T10:08:00Z",
+        "input_tokens": 15_000,
+        "cache_read_tokens": 295_000,
+    })
+    out2 = mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 480)
+    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K)" in out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Same-batch compaction suppresses stale >300K alarm if already compacted to <240K before hook ran
+    tr_batch = tmp_path / "ctx_batch.jsonl"
+    _append(tr_batch, {"type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 340_000})
+    _append(tr_batch, {"type": "PLANNER_RESPONSE", "input_tokens": 4_000, "cache_read_tokens": 80_000})
+    assert mod.handle_payload({"conversationId": "ctxb", "transcriptPath": str(tr_batch), "cwd": str(tmp_path)}, now=now) == {}
+
+    # Claude dialect usage accounting (input + cache_read + cache_creation >= 300K)
+    tr_cl = tmp_path / "ctx_claude.jsonl"
+    _append(tr_cl, {
+        "type": "assistant",
+        "timestamp": "2026-12-06T10:10:00Z",
+        "message": {
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {
+                "input_tokens": 5_000,
+                "cache_read_input_tokens": 280_000,
+                "cache_creation_input_tokens": 25_000,
+            },
+        },
+    })
+    out_cl = mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "ctx-cl", "transcript_path": str(tr_cl), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now,
+    )
+    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K)" in out_cl["hookSpecificOutput"]["additionalContext"]

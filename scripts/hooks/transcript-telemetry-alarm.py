@@ -10,6 +10,9 @@ Addresses the structural gaps measured in the 2026-11-19..12-03 audit:
      posttool-harness-defect.sh parity to agy, where PostToolUse lacks stdout).
   3. Tunnel-vision grind streaks: >=3 consecutive command failures or >=25 tool calls
      without a commit or user checkpoint (Zoom-out cadence).
+  4. Context budget ceiling: >=300K prompt tokens (input + cache_read) nudges to
+     /compact or checkpoint-and-handoff before riding agy's ~520K auto-compact wall
+     and amplifying backend cache-routing misses (#2306).
 
 Uses an incremental per-session byte-offset cursor over `transcriptPath` so every
 invocation is O(delta) (<5ms), zero-LLM, and fires at most once per defect/cooldown.
@@ -54,6 +57,9 @@ ERR_STREAK_THRESHOLD = 3
 ERR_COOLDOWN_S = 15 * 60.0
 GRIND_TOOL_CALLS = 25
 GRIND_COOLDOWN_S = 20 * 60.0
+CTX_ALARM_TOKENS = 300_000
+CTX_RESET_TOKENS = 240_000
+CTX_COOLDOWN_S = 20 * 60.0
 INITIAL_TAIL_BYTES = 131_072
 
 _BG_START_RE = re.compile(
@@ -162,6 +168,7 @@ def _default_state() -> dict[str, Any]:
         "err_last_alarm": 0.0,
         "tool_burst": 0,
         "grind_last_alarm": 0.0,
+        "ctx_last_alarm": 0.0,
     }
 
 
@@ -329,7 +336,42 @@ def _record_tool_burst(n_calls: int, state: dict[str, Any], now_ts: float, alarm
         )
 
 
-def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, alarms: list[str]) -> None:
+def _int_or_zero(val: Any) -> int:
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _maybe_context_alarm(
+    total_ctx: int, state: dict[str, Any], now_ts: float, ctx_alarms: list[str]
+) -> None:
+    if total_ctx <= 0:
+        return
+    if total_ctx < CTX_RESET_TOKENS:
+        state["ctx_last_alarm"] = 0.0
+        ctx_alarms.clear()
+        return
+    if total_ctx < CTX_ALARM_TOKENS:
+        return
+    last_ctx = float(state.get("ctx_last_alarm") or 0.0)
+    if now_ts - last_ctx >= CTX_COOLDOWN_S:
+        state["ctx_last_alarm"] = now_ts
+        ctx_alarms.append(
+            f"CONTEXT BUDGET ALARM ({total_ctx // 1000}K tokens >= {CTX_ALARM_TOKENS // 1000}K): "
+            "high context multiplies cache-read burn and mid-session cache misses (#2306). "
+            "Finish the current step, then /compact or write a checkpoint and hand off to a "
+            "fresh session (especially before going idle >10 min)."
+        )
+
+
+def _process_agy_event(
+    o: dict[str, Any],
+    state: dict[str, Any],
+    now_ts: float,
+    alarms: list[str],
+    ctx_alarms: list[str],
+) -> None:
     t = o.get("type")
     ts = _parse_iso(str(o.get("created_at") or "")) or now_ts
     c = o.get("content") if isinstance(o.get("content"), str) else ""
@@ -341,6 +383,9 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
         return
 
     if t == "PLANNER_RESPONSE":
+        total_ctx = _int_or_zero(o.get("input_tokens")) + _int_or_zero(o.get("cache_read_tokens"))
+        if total_ctx > 0:
+            _maybe_context_alarm(total_ctx, state, now_ts, ctx_alarms)
         tcs = o.get("tool_calls")
         if isinstance(tcs, list) and tcs:
             _record_tool_burst(len(tcs), state, now_ts, alarms)
@@ -406,24 +451,40 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, 
         _maybe_flaky_alarm(cmd, c, state, alarms)
 
 
-def _process_claude_event(o: dict[str, Any], state: dict[str, Any], now_ts: float, alarms: list[str]) -> None:
+def _process_claude_event(
+    o: dict[str, Any],
+    state: dict[str, Any],
+    now_ts: float,
+    alarms: list[str],
+    ctx_alarms: list[str],
+) -> None:
     t = o.get("type")
     ts = _parse_iso(str(o.get("timestamp") or "")) or now_ts
     msg = o.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
 
-    if t == "assistant" and isinstance(content, list):
-        tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
-        if tool_uses:
-            _record_tool_burst(len(tool_uses), state, now_ts, alarms)
-            for tu in tool_uses:
-                if tu.get("name") == "Bash":
-                    cmd = str((tu.get("input") or {}).get("command") or "")
-                    tid = str(tu.get("id") or "")
-                    if tid:
-                        state["claude_tool_starts"][tid] = [ts, cmd]
-                    if _COMMIT_CMD_RE.search(cmd):
-                        state["tool_burst"] = 0
+    if t == "assistant" and isinstance(msg, dict):
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            total_ctx = (
+                _int_or_zero(usage.get("input_tokens"))
+                + _int_or_zero(usage.get("cache_read_input_tokens"))
+                + _int_or_zero(usage.get("cache_creation_input_tokens"))
+            )
+            if total_ctx > 0:
+                _maybe_context_alarm(total_ctx, state, now_ts, ctx_alarms)
+        if isinstance(content, list):
+            tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+            if tool_uses:
+                _record_tool_burst(len(tool_uses), state, now_ts, alarms)
+                for tu in tool_uses:
+                    if tu.get("name") == "Bash":
+                        cmd = str((tu.get("input") or {}).get("command") or "")
+                        tid = str(tu.get("id") or "")
+                        if tid:
+                            state["claude_tool_starts"][tid] = [ts, cmd]
+                        if _COMMIT_CMD_RE.search(cmd):
+                            state["tool_burst"] = 0
         return
 
     if t == "user":
@@ -505,6 +566,7 @@ def handle_payload(
     telemetry_off = bool(cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists())
 
     alarms: list[str] = []
+    ctx_alarms: list[str] = []
     if not telemetry_off and transcript is not None and transcript.is_file():
         state = _load_state(sid8)
 
@@ -519,19 +581,21 @@ def handle_payload(
 
         for o in objs:
             if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
-                _process_agy_event(o, state, now_ts, alarms)
+                _process_agy_event(o, state, now_ts, alarms, ctx_alarms)
             elif o.get("type") in ("assistant", "user"):
-                _process_claude_event(o, state, now_ts, alarms)
+                _process_claude_event(o, state, now_ts, alarms, ctx_alarms)
 
         if is_mid_session_attach:
             alarms.clear()
+            ctx_alarms.clear()
             state["tool_burst"] = 0
             state["err_streak"] = 0
             state["pending_tools"] = []
+            state["ctx_last_alarm"] = 0.0
 
         _save_state(sid8, state)
 
-    all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms
+    all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms + ctx_alarms
     if not all_alarms:
         return {}
 
