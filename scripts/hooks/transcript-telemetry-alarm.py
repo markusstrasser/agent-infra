@@ -450,6 +450,36 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any], now_ts: floa
             state["err_streak"] = 0
 
 
+def _pop_pending_advisory(sid8: str, now_ts: float) -> str | None:
+    """Pop a one-shot PreToolUse advisory queued by pretool-circuit-breaker.py (e.g. TOOL-NEGLECT ALARM)."""
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid8)[:32]
+    if not safe:
+        return None
+    p = _state_dir() / f"pending-advisory-{safe}.json"
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not isinstance(raw, dict):
+        return None
+    msg = str(raw.get("message") or "").strip()
+    if not msg:
+        return None
+    try:
+        ts = float(raw.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if abs(now_ts - ts) > 300.0:
+        return None
+    return msg
+
+
 def handle_payload(
     payload: dict[str, Any], *, dialect: str = "agy", now: float | None = None
 ) -> dict[str, Any]:
@@ -459,55 +489,55 @@ def handle_payload(
         ws = payload.get("workspacePaths")
         if isinstance(ws, list) and ws and isinstance(ws[0], str):
             cwd = ws[0]
-    if cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists():
-        return {}
 
     transcript_raw = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
-    if not transcript_raw:
-        return {}
-    transcript = Path(transcript_raw)
-    if not transcript.is_file():
-        return {}
-
+    transcript = Path(transcript_raw) if transcript_raw else None
     sid = str(
         payload.get("conversationId")
         or payload.get("session_id")
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         or os.environ.get("CLAUDE_SESSION_ID")
-        or transcript.stem
+        or (transcript.stem if transcript is not None else "")
     )
     sid8 = sid[:8]
-    state = _load_state(sid8)
 
-    prev_offset = int(state.get("offset", -1))
-    objs, new_offset = _read_new_lines(transcript, prev_offset)
-    if new_offset != prev_offset:
-        state["offset"] = new_offset
-
-    # First attach mid-session (large existing file): seed bg_starts/offset silently so we
-    # never fire stale alarms for work that happened before the hook was attached.
-    is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
+    pending_advisory = _pop_pending_advisory(sid8, now_ts) if sid8 else None
+    telemetry_off = bool(cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists())
 
     alarms: list[str] = []
-    for o in objs:
-        if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
-            _process_agy_event(o, state, now_ts, alarms)
-        elif o.get("type") in ("assistant", "user"):
-            _process_claude_event(o, state, now_ts, alarms)
+    if not telemetry_off and transcript is not None and transcript.is_file():
+        state = _load_state(sid8)
 
-    if is_mid_session_attach:
-        alarms.clear()
-        state["tool_burst"] = 0
-        state["err_streak"] = 0
-        state["pending_tools"] = []
+        prev_offset = int(state.get("offset", -1))
+        objs, new_offset = _read_new_lines(transcript, prev_offset)
+        if new_offset != prev_offset:
+            state["offset"] = new_offset
 
-    _save_state(sid8, state)
-    if not alarms:
+        # First attach mid-session (large existing file): seed bg_starts/offset silently so we
+        # never fire stale alarms for work that happened before the hook was attached.
+        is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
+
+        for o in objs:
+            if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
+                _process_agy_event(o, state, now_ts, alarms)
+            elif o.get("type") in ("assistant", "user"):
+                _process_claude_event(o, state, now_ts, alarms)
+
+        if is_mid_session_attach:
+            alarms.clear()
+            state["tool_burst"] = 0
+            state["err_streak"] = 0
+            state["pending_tools"] = []
+
+        _save_state(sid8, state)
+
+    all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms
+    if not all_alarms:
         return {}
 
     # When a real friction alarm fires in agy, also trigger the detached cross-lab
     # side-watch (Policy C friction trigger, cooldown-gated, fail-open).
-    if dialect == "agy" and not os.environ.get("TRANSCRIPT_TELEMETRY_NO_WATCH"):
+    if alarms and transcript is not None and dialect == "agy" and not os.environ.get("TRANSCRIPT_TELEMETRY_NO_WATCH"):
         try:
             sw = Path(__file__).resolve().parent / "agy-side-watch.py"
             if sw.is_file():
@@ -526,7 +556,7 @@ def handle_payload(
             pass
 
     # Cap to 2 distinct alarms per step so injections stay concise.
-    body = "\n".join(alarms[:2])
+    body = "\n".join(all_alarms[:2])
     if dialect == "agy":
         return {"injectSteps": [{"systemMessage": {"systemMessage": body}}]}
     event = str(payload.get("hook_event_name") or "PostToolUse")

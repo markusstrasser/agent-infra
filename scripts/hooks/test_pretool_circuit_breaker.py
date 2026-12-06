@@ -1,6 +1,7 @@
 """Positive- and negative-control tests for pretool-circuit-breaker.py and cli_breaker_lib.py."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -673,27 +674,57 @@ def test_edit_fix_loop_exempts_land_and_git_while_usage_errors_still_lock(monkey
     assert "land.py" in blocked
 
 
-# ── Breaker 4: Artifact-keyed Pre-Spend ML Diagnostic Gate ────────────────────
+# ── Breaker 4: Artifact-keyed Pre-Spend ML Diagnostic Gate (`ml-diag-receipt/2`) ──
 
 ML_GATE = Path(__file__).resolve().parent / "ml_diag_gate.py"
+TELEMETRY_ALARM = Path(__file__).resolve().parent / "transcript-telemetry-alarm.py"
 
 
-def _valid_receipt(now_ts: float = 1_796_500_000.0, **overrides) -> dict:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_evidence_files(tmp_path: Path) -> tuple[Path, str, Path, str, Path]:
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    diag = ev_dir / "diagnose-report.json"
+    diag_bytes = b'{"probe_r2_ego": 0.81, "dead_buttons_greedy": 0, "wall_wedge_s": 0.0}\n'
+    diag.write_bytes(diag_bytes)
+
+    ev = ev_dir / "virgin-regrade.json"
+    ev_bytes = b'{"eval_root_min": 1000000, "win_rate": 0.73, "decode": "greedy"}\n'
+    ev.write_bytes(ev_bytes)
+
+    memo = ev_dir / "frontier-brief.md"
+    memo.write_text("# Frontier brief\n- arXiv:2510.13786\n", encoding="utf-8")
+    return diag, _sha256_bytes(diag_bytes), ev, _sha256_bytes(ev_bytes), memo
+
+
+def _valid_receipt_v2(
+    tmp_path: Path,
+    now_ts: float = 1_796_500_000.0,
+    **overrides,
+) -> dict:
+    diag, diag_sha, ev, ev_sha, memo = _make_evidence_files(tmp_path)
     created = datetime.fromtimestamp(now_ts - 3600.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = {
-        "schema_version": "ml-diag-receipt/1",
+    base: dict = {
+        "schema_version": "ml-diag-receipt/2",
         "project": "arena",
-        "git_sha": "9177e13c",
+        "git_sha": "3fd79a1a",
+        "config_hash": "cfg_a1b2c3d4",
         "created_utc": created,
         "producer": "arena_bots.learner.diagnose",
-        "artifacts": [{"path": "~/.cache/arena/models/doe-w5b-ppo-latest.vm.arena", "sha256": "8f1fbd7f"}],
-        "eval_roots_valid": True,
-        "mech_interp_ok": True,
-        "trace_autopsy_done": True,
-        "frontier_checked": True,
-        "frontier_refs": ["arXiv:2510.13786"],
-        "lever_justification": "Fixed-bank GRU probe + deployment decode autopsy complete before spend.",
-        "metrics": {"probe_r2": 0.81, "dead_btns_greedy": 0, "eval_root_min": 900000},
+        "evidence": {
+            "diagnose_report": {"path": str(diag), "sha256": diag_sha},
+            "eval_report": {"path": str(ev), "sha256": ev_sha},
+        },
+        "prereg": {
+            "hypothesis": "Ego-frame belief_aux + unfreezing stems improves WvM winrate.",
+            "min_delta": "+15pp WvM on virgin >=1M roots",
+            "kill_threshold": "< +5pp WvM or > 5pp mirror drop after 15 iters",
+        },
+        "frontier_refs": ["arXiv:2510.13786", str(memo)],
+        "metrics": {"probe_r2_ego": 0.81, "dead_btns_greedy": 0, "eval_root_min": 1_000_000},
     }
     base.update(overrides)
     return base
@@ -737,12 +768,13 @@ def test_ml_spend_gate_target_classifier():
         assert not gate.is_training_modal_target(ref, is_module=is_mod), f"unexpected training: {ref}"
 
 
-def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_valid(monkeypatch, tmp_path: Path):
+def test_ml_spend_gate_v2_crypto_evidence_parallel_receipts_and_bypasses(monkeypatch, tmp_path: Path):
     _setup_dirs(monkeypatch, tmp_path)
     cache_dir = tmp_path / "cache"
     monkeypatch.setenv("ML_DIAG_CACHE_DIR", str(cache_dir))
     monkeypatch.delenv("ML_DIAG_RECEIPT_PATH", raising=False)
-    mod = _load_mod(HOOK, "pretool_cb_ml_gate")
+    mod = _load_mod(HOOK, "pretool_cb_ml_gate_v2")
+    gate = _load_mod(ML_GATE, "ml_diag_gate_v2_helper")
 
     repo = tmp_path / "arena"
     (repo / ".git").mkdir(parents=True)
@@ -751,7 +783,7 @@ def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_vali
     def run_agy(cmd: str, cwd: Path = repo) -> str | None:
         return mod.evaluate(
             {
-                "conversationId": "ml-gate-1",
+                "conversationId": "ml-gate-v2",
                 "cwd": str(cwd),
                 "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
             },
@@ -763,7 +795,7 @@ def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_vali
         "ARENA_PPO_WHEEL=/tmp/w.whl PYTHONPATH=bots uv run --no-project "
         "--with 'modal[api-proxy-support]==1.6.4' --with torch==2.15.0 "
         "python -m modal run --detach -m arena_bots.learner.modal_ppo "
-        "--stage e2.2 --run-id test-1 --max-dollars 1.50"
+        "--stage e2.2 --run-id cfg_a1b2c3d4 --max-dollars 1.50"
     )
 
     # Positive control 1: missing receipt blocks paid launch (even with telemetry-alarm-off!)
@@ -772,17 +804,21 @@ def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_vali
     blocked = run_agy(real_arena_cmd)
     assert blocked is not None
     assert "Pre-spend ML diagnostic gate" in blocked
-    assert "diag-receipt-latest.json" in blocked
-    assert "arena_bots.learner.diagnose" in blocked
+    assert "ml-diag-receipt/2" in blocked
+    assert "diag-receipt-<git_sha>-<config_hash>.json" in blocked
 
-    # Positive control 2: dollar cap > 0.50 and last-flag-wins still block
+    # Positive control 2: dollar cap > 0.50, cap smuggling with --allow-unverified-smoke, and last-flag-wins block
     assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.51") is not None
     assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.50 --max-dollars 2.00") is not None
+    assert run_agy("modal run bots/modal_ppo.py --allow-unverified-smoke --max-dollars 5.00") is not None
     assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.25 && modal run bots/modal_ppo.py --max-dollars 1.50") is not None
 
-    # Negative controls: dry-run, smoke, <=$0.50, help, non-training, unrelated CLIs ALL allowed
+    # Negative controls: dry-run, eval-only, --allow-unverified-smoke, smoke, <=$0.50, help, non-training ALL allowed
     assert run_agy(real_arena_cmd + " --dry-run") is None
     assert run_agy("modal run bots/modal_ppo.py --dry-run=true") is None
+    assert run_agy("modal run bots/modal_ppo.py --eval-only") is None
+    assert run_agy("modal run bots/modal_ppo.py --allow-unverified-smoke") is None
+    assert run_agy("modal run bots/modal_ppo.py --allow-unverified-smoke --max-dollars 0.50") is None
     assert run_agy("modal run bots/modal_ppo.py --smoke") is None
     assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.50") is None
     assert run_agy("modal run bots/modal_ppo.py --max-dollars=0.25") is None
@@ -797,82 +833,425 @@ def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_vali
     assert run_agy("cargo nextest run -p arena-core") is None
     assert run_agy("python -m arena_bots.learner.modal_ppo --dry-run") is None
 
-    receipt_path = cache_dir / "arena" / "diag-receipt-latest.json"
+    # Keyed receipt path: diag-receipt-<git_sha>-<config_hash>.json
+    receipt_path = gate.receipt_path_for("arena", "3fd79a1a", "cfg_a1b2c3d4", cache_dir=cache_dir)
+    assert receipt_path.name == "diag-receipt-3fd79a1a-cfg_a1b2c3d4.json"
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Positive control 3: stale receipt (>48h) blocks
+    # (a) Positive control: retired v1 self-attested boolean receipt MUST BE DENIED
+    v1_receipt = {
+        "schema_version": "ml-diag-receipt/1",
+        "git_sha": "3fd79a1a",
+        "created_utc": datetime.fromtimestamp(now_ts - 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "eval_roots_valid": True,
+        "mech_interp_ok": True,
+        "trace_autopsy_done": True,
+        "frontier_checked": True,
+        "frontier_refs": ["arXiv:2510.13786"],
+    }
+    receipt_path.write_text(json.dumps(v1_receipt), encoding="utf-8")
+    v1_deny = run_agy(real_arena_cmd)
+    assert v1_deny is not None and "ml-diag-receipt/1" in v1_deny and "retired" in v1_deny
+
+    # (a) Positive control: forged sha256 in ml-diag-receipt/2 MUST BE DENIED!
+    valid = _valid_receipt_v2(tmp_path, now_ts)
+    forged_diag = json.loads(json.dumps(valid))
+    forged_diag["evidence"]["diagnose_report"]["sha256"] = "0" * 64
+    receipt_path.write_text(json.dumps(forged_diag), encoding="utf-8")
+    forged_deny = run_agy(real_arena_cmd)
+    assert forged_deny is not None and "diagnose_report.sha256 mismatch" in forged_deny
+
+    forged_eval = json.loads(json.dumps(valid))
+    forged_eval["evidence"]["eval_report"]["sha256"] = "f" * 64
+    receipt_path.write_text(json.dumps(forged_eval), encoding="utf-8")
+    eval_forged_deny = run_agy(real_arena_cmd)
+    assert eval_forged_deny is not None and "eval_report.sha256 mismatch" in eval_forged_deny
+
+    # Positive control: missing evidence file & empty 0-byte evidence file MUST BE DENIED
+    missing_ev = json.loads(json.dumps(valid))
+    missing_ev["evidence"]["eval_report"]["path"] = str(tmp_path / "does-not-exist.json")
+    receipt_path.write_text(json.dumps(missing_ev), encoding="utf-8")
+    miss_deny = run_agy(real_arena_cmd)
+    assert miss_deny is not None and "does not exist" in miss_deny
+
+    empty_file = tmp_path / "empty.json"
+    empty_file.write_bytes(b"")
+    empty_ev = json.loads(json.dumps(valid))
+    empty_ev["evidence"]["diagnose_report"] = {"path": str(empty_file), "sha256": _sha256_bytes(b"")}
+    receipt_path.write_text(json.dumps(empty_ev), encoding="utf-8")
+    empty_deny = run_agy(real_arena_cmd)
+    assert empty_deny is not None and "is empty" in empty_deny
+
+    # Positive control: stale (>48h), future-dated, invalid prereg/frontier_refs/metrics/NaN all DENIED
     stale_ts = datetime.fromtimestamp(now_ts - 49 * 3600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=stale_ts)), encoding="utf-8")
-    stale_deny = run_agy(real_arena_cmd)
-    assert stale_deny is not None and "stale receipt" in stale_deny
-
-    # Positive control 4: future-dated receipt blocks
     future_ts = datetime.fromtimestamp(now_ts + 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=future_ts)), encoding="utf-8")
-    assert run_agy(real_arena_cmd) is not None
-
-    # Positive control 5: invalid field mutations each block
     for bad_patch, expected_substr in (
-        ({"eval_roots_valid": False}, "eval_roots_valid"),
-        ({"mech_interp_ok": False}, "mech_interp_ok"),
-        ({"trace_autopsy_done": False}, "trace_autopsy_done"),
-        ({"frontier_checked": False}, "frontier_checked"),
-        ({"eval_roots_valid": 1}, "eval_roots_valid"),
-        ({"mech_interp_ok": "true"}, "mech_interp_ok"),
+        ({"created_utc": stale_ts}, "stale receipt"),
+        ({"created_utc": future_ts}, "in the future"),
         ({"git_sha": "TBD"}, "git_sha"),
-        ({"git_sha": None}, "git_sha"),
-        ({"frontier_refs": [], "lever_justification": ""}, "frontier_refs"),
-        ({"frontier_refs": [], "lever_justification": "too short"}, "lever_justification"),
+        ({"config_hash": ""}, "config_hash"),
+        ({"prereg": {"hypothesis": "tbd", "min_delta": "+5pp", "kill_threshold": "<2pp"}}, "prereg.hypothesis"),
+        ({"prereg": {"hypothesis": "Real hypothesis here", "min_delta": "", "kill_threshold": "<2pp"}}, "prereg.min_delta"),
+        ({"prereg": {"hypothesis": "Real hypothesis here", "min_delta": "+5pp", "kill_threshold": None}}, "prereg.kill_threshold"),
+        ({"frontier_refs": []}, "frontier_refs"),
+        ({"frontier_refs": ["none"]}, "frontier_refs[0]"),
+        ({"frontier_refs": [str(tmp_path / "missing-memo.md")]}, "does not exist"),
+        ({"eval_roots_valid": False}, "eval_roots_valid"),
         ({"metrics": {"probe_r2": None}}, "null machine metric"),
+        ({"metrics": {"probe_r2": float("nan")}}, "non-finite"),
     ):
-        receipt_path.write_text(json.dumps(_valid_receipt(now_ts, **bad_patch)), encoding="utf-8")
+        mutated = _valid_receipt_v2(tmp_path, now_ts, **bad_patch)
+        receipt_path.write_text(json.dumps(mutated), encoding="utf-8")
         deny = run_agy(real_arena_cmd)
-        assert deny is not None and expected_substr in deny, f"expected deny on {bad_patch}, got {deny!r}"
+        assert deny is not None and expected_substr in deny, f"expected deny ({expected_substr}) on {bad_patch}, got {deny!r}"
 
-    # Positive control 6: NaN / Infinity in JSON machine metrics blocks (not silently accepted!)
-    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, metrics={"probe_r2": float("nan")})), encoding="utf-8")
-    nan_deny = run_agy(real_arena_cmd)
-    assert nan_deny is not None and "non-finite" in nan_deny
-
-    # Positive control 7: empty JSON object blocks
-    receipt_path.write_text("{}", encoding="utf-8")
-    assert run_agy(real_arena_cmd) is not None
-
-    # Negative control: valid fresh receipt with frontier_refs ALLOWS
-    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, lever_justification="")), encoding="utf-8")
+    # (b) Negative control: genuine existing files with matching sha256 + prereg + frontier_refs ALLOWED!
+    receipt_path.write_text(json.dumps(_valid_receipt_v2(tmp_path, now_ts)), encoding="utf-8")
     assert run_agy(real_arena_cmd) is None
 
-    # Negative control: valid fresh receipt with lever_justification (no arXiv refs) ALLOWS
-    receipt_path.write_text(
-        json.dumps(_valid_receipt(now_ts, frontier_refs=[], lever_justification="ml-ladder: obs/action-repr fix verified on $0 probe")),
-        encoding="utf-8",
+    # Numeric prereg thresholds + named memo ref also ALLOWED
+    numeric_prereg = _valid_receipt_v2(
+        tmp_path,
+        now_ts,
+        prereg={"hypothesis": "Ego belief aux raises WvM winrate", "min_delta": 0.10, "kill_threshold": -0.03},
+        frontier_refs=["2611.38548", "memo:2026-12-06-causal-mech-interp"],
     )
+    receipt_path.write_text(json.dumps(numeric_prereg), encoding="utf-8")
     assert run_agy(real_arena_cmd) is None
 
-    # Repo-local receipt supersedes older stale cache receipt + `cd <repo> && modal run` resolves repo slug
-    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=stale_ts)), encoding="utf-8")
-    os.utime(receipt_path, (now_ts - 100, now_ts - 100))
-    local_receipt = repo / ".claude" / "cache" / "diag-receipt-latest.json"
-    local_receipt.parent.mkdir(parents=True, exist_ok=True)
-    local_receipt.write_text(json.dumps(_valid_receipt(now_ts)), encoding="utf-8")
-    os.utime(local_receipt, (now_ts, now_ts))
-    assert run_agy(f"cd {repo} && {real_arena_cmd}", cwd=tmp_path) is None
+    # Tampering with evidence file bytes after receipt was written MUST NOW DENY!
+    Path(numeric_prereg["evidence"]["diagnose_report"]["path"]).write_bytes(b'{"tampered": true}\n')
+    tamper_deny = run_agy(real_arena_cmd)
+    assert tamper_deny is not None and "sha256 mismatch" in tamper_deny
 
-    # Fail-open control: corrupt/truncated receipt JSON fails open (does not block)
+    # (c) Parallel `diag-receipt-<sha>-<cfg>.json` files do NOT collide and route by config/run-id
+    receipt_a = gate.receipt_path_for("arena", "3fd79a1a", "cfg_alpha", cache_dir=cache_dir)
+    receipt_b = gate.receipt_path_for("arena", "3fd79a1a", "cfg_beta", cache_dir=cache_dir)
+    assert receipt_a != receipt_b
+    valid_a = _valid_receipt_v2(tmp_path / "run_a", now_ts, config_hash="cfg_alpha")
+    forged_b = _valid_receipt_v2(tmp_path / "run_b", now_ts, config_hash="cfg_beta")
+    forged_b["evidence"]["eval_report"]["sha256"] = "a" * 64
+    receipt_a.write_text(json.dumps(valid_a), encoding="utf-8")
+    os.utime(receipt_a, (now_ts - 10, now_ts - 10))
+    receipt_b.write_text(json.dumps(forged_b), encoding="utf-8")
+    os.utime(receipt_b, (now_ts, now_ts))
+
+    # Even though receipt_b is newer and forged, --run-id cfg_alpha selects receipt_a and ALLOWS!
+    assert run_agy("modal run bots/modal_ppo.py --run-id cfg_alpha --max-dollars 2.00") is None
+    # --run-id cfg_beta selects receipt_b and DENIES on its forged sha256!
+    beta_deny = run_agy("modal run bots/modal_ppo.py --run-id cfg_beta --max-dollars 2.00")
+    assert beta_deny is not None and "sha256 mismatch" in beta_deny
+    # Clean up forged_b and verify repo-local keyed receipt supersedes stale cache + `cd <repo>` works
+    receipt_b.unlink()
+    receipt_a.unlink()
+    receipt_path.write_text(json.dumps(_valid_receipt_v2(tmp_path, now_ts, created_utc=stale_ts)), encoding="utf-8")
+    os.utime(receipt_path, (now_ts - 100, now_ts - 100))
+    local_receipt = repo / ".claude" / "cache" / "diag-receipt-3fd79a1a-cfg_local.json"
+    local_receipt.parent.mkdir(parents=True, exist_ok=True)
+    local_receipt.write_text(json.dumps(_valid_receipt_v2(tmp_path, now_ts, config_hash="cfg_local")), encoding="utf-8")
+    os.utime(local_receipt, (now_ts, now_ts))
+    assert run_agy(f"cd {repo} && modal run bots/modal_ppo.py --max-dollars 1.50", cwd=tmp_path) is None
+
+    # (f) Fail-open controls: corrupt/truncated receipt JSON and non-dict JSON root fail open
     local_receipt.write_text("{truncated-json", encoding="utf-8")
     os.utime(local_receipt, (now_ts + 10, now_ts + 10))
-    assert run_agy(real_arena_cmd) is None
-
-    # Fail-open control: non-dict JSON root fails open
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 1.50") is None
     local_receipt.write_text("[1, 2, 3]", encoding="utf-8")
-    assert run_agy(real_arena_cmd) is None
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 1.50") is None
 
 
-def test_ml_spend_gate_cli_subprocess_both_dialects_and_malformed_stdin(tmp_path: Path):
+def test_canonical_tool_neglect_scratch_bypass_and_required_before_paid(monkeypatch, tmp_path: Path):
+    _setup_dirs(monkeypatch, tmp_path)
+    cache_dir = tmp_path / "cache"
+    telemetry_dir = tmp_path / "telemetry"
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("ML_DIAG_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(telemetry_dir))
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
+    monkeypatch.delenv("ML_DIAG_RECEIPT_PATH", raising=False)
+
+    mod = _load_mod(HOOK, "pretool_cb_neglect")
+    gate = _load_mod(ML_GATE, "ml_diag_gate_neglect")
+
+    repo = tmp_path / "arena"
+    (repo / ".git").mkdir(parents=True)
+    now_ts = 1_796_500_000.0
+
+    # Negative control: repo WITHOUT canonical_tools.json is a zero-cost no-op (no false alarms!)
+    deny_none, adv_none = mod.evaluate_decision(
+        {
+            "conversationId": "neg-0",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": str(repo / "scratch" / "my_grader.py"),
+                    "Content": "from arena_bots.learner.exploit_gate import play_native_panel\n",
+                },
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert deny_none is None and adv_none is None
+
+    # Create declarative repo manifest `tools/canonical_tools.json`
+    manifest_path = repo / "tools" / "canonical_tools.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schema_version": "canonical-tools/1",
+        "tools": [
+            {
+                "name": "diagnose",
+                "cmd": "uv run --project bots python3 -m arena_bots.learner.diagnose --vm <model>",
+                "proof_globs": [str(cache_dir / "arena" / "diag-receipt-*.json")],
+                "max_age_hours": 48,
+                "required_before_paid": True,
+            },
+            {
+                "name": "referee",
+                "cmd": "uv run --project bots python3 -m arena_bots.referee --vm <model>",
+                "proof_globs": ["~/.cache/arena/referee/touches.sqlite3"],
+                "max_age_hours": 48,
+                "required_before_paid": False,
+            },
+            {
+                "name": "frontier",
+                "cmd": "frontier brief --auto . && frontier shepard . --project arena",
+                "proof_globs": ["~/.cache/frontier/scan/*", "~/.cache/frontier/text/*"],
+                "max_age_hours": 72,
+                "required_before_paid": True,
+            },
+        ],
+        "scratch_bypass_patterns": [
+            {
+                "pattern": r"\b(?:play_native_panel|exploit_gate|load_artifact)\b",
+                "tools": ["diagnose", "referee"],
+            }
+        ],
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # (d) Positive control 1: write_file to scratch/my_grader.py importing play_native_panel while stale
+    #     -> emits loud TOOL-NEGLECT ALARM advisory AND allows write (deny_reason is None)!
+    deny, adv = mod.evaluate_decision(
+        {
+            "conversationId": "neg-1",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": str(repo / "scratch" / "my_grader.py"),
+                    "Content": "from arena_bots.learner.exploit_gate import play_native_panel\n",
+                },
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert deny is None
+    assert adv is not None
+    assert "TOOL-NEGLECT ALARM:" in adv
+    assert "Canonical tool diagnose has not run in never" in adv
+    assert "Canonical tool referee has not run in never" in adv
+    assert "arena_bots.learner.diagnose" in adv
+    assert "arena_bots.referee" in adv
+
+    # Positive control 2: brain scratch dir outside repo still resolves manifest from cwd!
+    brain_scratch = tmp_path / "brain" / "sess1" / "scratch" / "autopsy.py"
+    deny_b, adv_b = mod.evaluate_decision(
+        {
+            "conversationId": "neg-1",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(brain_scratch), "Content": "art = load_artifact('x.vm.arena')\n"},
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert deny_b is None and adv_b is not None and "TOOL-NEGLECT ALARM:" in adv_b
+
+    # Positive control 3: edit_file on scratch/*.py and inline `python3 -c` / heredoc fire advisory!
+    deny_e, adv_e = mod.evaluate_decision(
+        {
+            "session_id": "neg-cl",
+            "cwd": str(repo),
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": str(repo / "scratch" / "probe.py"),
+                "old_string": "pass",
+                "new_string": "from arena_bots.learner.exploit_gate import eval_panel",
+            },
+        },
+        dialect="claude",
+        now=now_ts,
+    )
+    assert deny_e is None and adv_e is not None and "TOOL-NEGLECT ALARM:" in adv_e
+
+    deny_c, adv_c = mod.evaluate_decision(
+        {
+            "conversationId": "neg-1",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "PYTHONPATH=bots uv run python3 -c 'import arena_bots; play_native_panel()'"},
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert deny_c is None and adv_c is not None and "TOOL-NEGLECT ALARM:" in adv_c
+
+    # Negative controls: editing real repo source, running canonical CLI, rg search, harmless python -c stay silent
+    for tool_name, tool_args in (
+        ("edit_file", {"Path": str(repo / "bots" / "arena_bots" / "learner" / "diagnose.py"), "Replacement": "play_native_panel()"}),
+        ("run_command", {"CommandLine": "uv run --project bots python3 -m arena_bots.referee --vm x.vm.arena"}),
+        ("run_command", {"CommandLine": "rg play_native_panel bots/"}),
+        ("run_command", {"CommandLine": "python3 -c 'print(1 + 1)'"}),
+        ("write_file", {"Path": str(repo / "scratch" / "notes.md"), "Content": "play_native_panel notes"}),
+    ):
+        d_ok, a_ok = mod.evaluate_decision(
+            {"conversationId": "neg-1", "cwd": str(repo), "toolCall": {"name": tool_name, "args": tool_args}},
+            dialect="agy",
+            now=now_ts,
+        )
+        assert d_ok is None and a_ok is None, f"unexpected trigger on {tool_name} {tool_args}: {d_ok!r} / {a_ok!r}"
+
+    # (e) Positive control: stale `frontier` blocks paid `modal run` when `required_before_paid: true`,
+    #     EVEN when a completely valid, fresh sha256-verified `ml-diag-receipt/2` is present!
+    valid_receipt_path = gate.receipt_path_for("arena", "3fd79a1a", "cfg_paid1", cache_dir=cache_dir)
+    valid_receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    valid_receipt_path.write_text(
+        json.dumps(_valid_receipt_v2(tmp_path, now_ts, config_hash="cfg_paid1")),
+        encoding="utf-8",
+    )
+    os.utime(valid_receipt_path, (now_ts - 1800, now_ts - 1800))
+
+    # Write a STALE (100h old) frontier proof file -> must still HARD-DENY paid modal run!
+    frontier_scan = fake_home / ".cache" / "frontier" / "scan" / "scan-old.json"
+    frontier_scan.parent.mkdir(parents=True, exist_ok=True)
+    frontier_scan.write_text("{}\n", encoding="utf-8")
+    os.utime(frontier_scan, (now_ts - 100 * 3600, now_ts - 100 * 3600))
+
+    paid_cmd = "modal run -m arena_bots.learner.modal_ppo --stage e2.2 --max-dollars 2.00"
+    stale_tool_deny = mod.evaluate(
+        {"conversationId": "neg-paid", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": paid_cmd}}},
+        dialect="agy",
+        now=now_ts,
+    )
+    assert stale_tool_deny is not None
+    assert "required canonical tool `frontier` is stale" in stale_tool_deny
+    assert "frontier brief --auto ." in stale_tool_deny
+
+    # Cheap/dry bypass still allowed even when required_before_paid tools are stale
+    assert mod.evaluate(
+        {"conversationId": "neg-paid", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": paid_cmd + " --dry-run"}}},
+        dialect="agy",
+        now=now_ts,
+    ) is None
+    assert mod.evaluate(
+        {"conversationId": "neg-paid", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "modal run bots/modal_ppo.py --allow-unverified-smoke"}}},
+        dialect="agy",
+        now=now_ts,
+    ) is None
+
+    # Refresh frontier proof artifact (within 72h) -> paid modal run NOW ALLOWED (referee is required_before_paid=false)!
+    os.utime(frontier_scan, (now_ts - 3600, now_ts - 3600))
+    assert mod.evaluate(
+        {"conversationId": "neg-paid", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": paid_cmd}}},
+        dialect="agy",
+        now=now_ts,
+    ) is None
+
+    # Refresh referee proof artifact -> now BOTH diagnose & referee are fresh -> scratch write stays SILENT!
+    ref_db = fake_home / ".cache" / "arena" / "referee" / "touches.sqlite3"
+    ref_db.parent.mkdir(parents=True, exist_ok=True)
+    ref_db.write_bytes(b"sqlite")
+    os.utime(ref_db, (now_ts - 600, now_ts - 600))
+    d_fresh, a_fresh = mod.evaluate_decision(
+        {
+            "conversationId": "neg-1",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": str(repo / "scratch" / "my_grader.py"),
+                    "Content": "from arena_bots.learner.exploit_gate import play_native_panel\n",
+                },
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert d_fresh is None and a_fresh is None
+
+    # Also test `.claude/canonical-tools.json` fallback + malformed manifest/regex fail-open (f)
+    manifest_path.unlink()
+    alt_manifest = repo / ".claude" / "canonical-tools.json"
+    alt_manifest.parent.mkdir(parents=True, exist_ok=True)
+
+    # (f) Malformed JSON manifest fails open cleanly on BOTH scratch writes and paid modal run
+    alt_manifest.write_text("{broken json", encoding="utf-8")
+    assert mod.evaluate_decision(
+        {
+            "conversationId": "neg-f",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(repo / "scratch" / "x.py"), "Content": "play_native_panel()"},
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    ) == (None, None)
+    assert mod.evaluate(
+        {"conversationId": "neg-f", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": paid_cmd}}},
+        dialect="agy",
+        now=now_ts,
+    ) is None
+
+    # (f) Malformed regex inside scratch_bypass_patterns is skipped cleanly while valid sibling regex still works
+    alt_manifest.write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {
+                        "name": "diagnose",
+                        "cmd": "uv run --project bots python3 -m arena_bots.learner.diagnose",
+                        "proof_globs": [str(tmp_path / "never-created-*.json")],
+                        "max_age_hours": 24,
+                    }
+                ],
+                "scratch_bypass_patterns": ["[unclosed-regex", r"\bplay_native_panel\b"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    d_rx, a_rx = mod.evaluate_decision(
+        {
+            "conversationId": "neg-f",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(repo / "scratch" / "x.py"), "Content": "play_native_panel()"},
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert d_rx is None and a_rx is not None and "TOOL-NEGLECT ALARM:" in a_rx
+
+
+def test_ml_spend_gate_and_neglect_cli_subprocess_both_dialects_and_malformed_stdin(tmp_path: Path):
     env = os.environ.copy()
     env["AGENT_STOP_DIR"] = str(tmp_path / "STOP")
     env["PRETOOL_BREAKER_STATE_DIR"] = str(tmp_path / "state")
     env["ML_DIAG_CACHE_DIR"] = str(tmp_path / "cache")
+    env["TRANSCRIPT_TELEMETRY_DIR"] = str(tmp_path / "telemetry")
+    env["TRANSCRIPT_TELEMETRY_NO_WATCH"] = "1"
     env.pop("ML_DIAG_RECEIPT_PATH", None)
 
     cmd = "modal run bots/modal_ppo.py --stage e2.2 --max-dollars 1.50"
@@ -902,6 +1281,103 @@ def test_ml_spend_gate_cli_subprocess_both_dialects_and_malformed_stdin(tmp_path
     out_agy = json.loads(p_agy.stdout)
     assert out_agy["decision"] == "deny"
     assert "Pre-spend ML diagnostic gate" in out_agy["reason"]
+
+    # Subprocess advisory output on BOTH dialects + agy PreInvocation systemMessage handoff
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    manifest = repo / "tools" / "canonical_tools.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {
+                        "name": "referee",
+                        "cmd": "uv run --project bots python3 -m arena_bots.referee",
+                        "proof_globs": [str(tmp_path / "missing-touches.sqlite3")],
+                        "max_age_hours": 48,
+                    }
+                ],
+                "scratch_bypass_patterns": [r"\bplay_native_panel\b"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Claude dialect advisory: exit 0 + hookSpecificOutput.additionalContext (Codex-compatible!)
+    p_adv_cl = subprocess.run(
+        [sys.executable, str(HOOK), "--dialect", "claude"],
+        input=json.dumps(
+            {
+                "session_id": "advcl1234",
+                "cwd": str(repo),
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(repo / "scratch" / "my_grader.py"),
+                    "content": "from arena_bots import play_native_panel\n",
+                },
+            }
+        ),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_adv_cl.returncode == 0
+    out_adv_cl = json.loads(p_adv_cl.stdout)
+    assert out_adv_cl["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert "TOOL-NEGLECT ALARM:" in out_adv_cl["hookSpecificOutput"]["additionalContext"]
+
+    # Agy dialect advisory: exit 0 + {"decision":"allow","reason":...} + one-shot PreInvocation systemMessage
+    p_adv_agy = subprocess.run(
+        [sys.executable, str(HOOK), "--dialect", "agy"],
+        input=json.dumps(
+            {
+                "conversationId": "advagy99-aaaa",
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": str(repo / "scratch" / "my_grader.py"),
+                        "Content": "from arena_bots import play_native_panel\n",
+                    },
+                },
+            }
+        ),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_adv_agy.returncode == 0
+    out_adv_agy = json.loads(p_adv_agy.stdout)
+    assert out_adv_agy["decision"] == "allow"
+    assert "TOOL-NEGLECT ALARM:" in out_adv_agy["reason"]
+
+    # Immediate next PreInvocation in transcript-telemetry-alarm.py pops and delivers it as systemMessage once!
+    p_preinv = subprocess.run(
+        [sys.executable, str(TELEMETRY_ALARM), "--dialect", "agy"],
+        input=json.dumps({"conversationId": "advagy99-aaaa", "cwd": str(repo)}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_preinv.returncode == 0
+    out_preinv = json.loads(p_preinv.stdout)
+    assert "TOOL-NEGLECT ALARM:" in out_preinv["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Second PreInvocation does NOT repeat (one-shot!)
+    p_preinv2 = subprocess.run(
+        [sys.executable, str(TELEMETRY_ALARM), "--dialect", "agy"],
+        input=json.dumps({"conversationId": "advagy99-aaaa", "cwd": str(repo)}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_preinv2.returncode == 0
+    assert json.loads(p_preinv2.stdout) == {}
 
     # Malformed stdin fails open on BOTH dialects
     for dialect in ("claude", "agy"):

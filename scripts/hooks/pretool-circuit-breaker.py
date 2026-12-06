@@ -1,34 +1,43 @@
 #!/usr/bin/env python3
-"""pretool-circuit-breaker.py — mechanical PreToolUse circuit breakers (STOP, ML spend gate, 3-strike CLI --help, polling).
+"""pretool-circuit-breaker.py — mechanical PreToolUse circuit breakers (STOP, ML spend gate, tool-neglect detector, 3-strike CLI --help, polling).
 
 Stdlib-only, zero-LLM, fail-open on internal errors, zero subprocesses on happy path.
-Supports both Claude Code (`--dialect claude`, exit 2 + stderr on deny) and
-Antigravity (`--dialect agy`, exit 0 + `{"decision":"deny","reason":...}`).
+Supports both Claude Code (`--dialect claude`, exit 2 + stderr on deny,
+`hookSpecificOutput.additionalContext` on advisory) and Antigravity (`--dialect agy`,
+exit 0 + `{"decision":"deny"|"allow","reason":...}` plus one-shot PreInvocation
+`systemMessage` handoff via `transcript-telemetry-alarm.py`).
 
-Four deterministic circuit breakers (Fable A9 remediation):
+Five deterministic circuit breakers / detectors (Fable A9 & #105 remediation):
   1. Mid-turn STOP file: checks `~/.claude/STOP/{session_id, session_id[:8], project_slug}`
      on EVERY PreToolUse; if present, immediately denies with the STOP file's text.
      Unconditional (never disabled by `.claude/telemetry-alarm-off`).
   2. Artifact-keyed Pre-Spend ML Diagnostic Gate (`ml_diag_gate.py`): intercepts live paid
      `modal run` ML training launches (`modal_ppo.py`, `train*.py`, etc. without `--dry-run`,
-     `--smoke`, or `--max-dollars <= 0.50`) and requires a fresh (<48h) machine-written JSON
-     receipt (`~/.cache/<project>/diag-receipt-latest.json` or repo-local) with valid
-     `git_sha`, `created_utc`, `eval_roots_valid`, `mech_interp_ok`, `trace_autopsy_done`,
-     `frontier_checked` (+ `frontier_refs` / `lever_justification`), and finite non-null metrics.
-     Unconditional (never disabled by `.claude/telemetry-alarm-off`); fails open on corrupt JSON.
-  3. 3-strike CLI `--help` guard: tracks consecutive non-zero exits of `cloud.py`,
+     `--eval-only`, `--allow-unverified-smoke`, `--smoke`, or `--max-dollars <= 0.50`) and
+     requires (a) fresh proof artifacts for any `required_before_paid: true` tool in the repo's
+     optional `tools/canonical_tools.json` (or `.claude/canonical-tools.json`), and (b) a fresh
+     (<48h) SHA-256-verified `ml-diag-receipt/2` JSON receipt keyed by `(git_sha, config_hash)`
+     (`~/.cache/<project>/diag-receipt-<sha>-<cfg>.json` or repo-local) with verified
+     `evidence.{diagnose_report,eval_report}` digests, `prereg`, `frontier_refs`, and finite
+     non-null metrics. Unconditional; fails open on corrupt JSON.
+  3. Canonical-Tool Neglect & Scratch-Bypass Detector (`ml_diag_gate.py`): when a repo declares
+     `tools/canonical_tools.json` or `.claude/canonical-tools.json`, warns (advisory-only, never
+     deadlocks) on `write_file`/`edit_file` to `scratch/*.py` or inline `python -c` / heredoc
+     matching `scratch_bypass_patterns` while a referenced canonical tool is stale/unused.
+     Zero-cost no-op on repos without a manifest.
+  4. 3-strike CLI `--help` guard: tracks consecutive non-zero exits of `cloud.py`,
      `land.py`, `modal`, `cargo`, and `git` via an O(delta) transcript cursor
      (separate state dir from `transcript-telemetry-alarm.py` so cursors never race).
      Blocks the 4th consecutive attempt of the same CLI until `<tool> --help` / `-h` / `help`
      is run (which is always allowed and unlocks the CLI). Resets on exit 0 or new user turn;
      exempts normal edit->`cargo test` TDD loops (unless CLI usage error) and benign exit-1
      `git` predicates (`git grep`, `git diff --quiet`, `git check-ignore`, `git merge-base --is-ancestor`).
-  4. `manage_task(Action="status")` polling breaker: blocks >=2 consecutive status polls on
+  5. `manage_task(Action="status")` polling breaker: blocks >=2 consecutive status polls on
      the same `TaskId` within 90s with no intervening non-poll call (`manage_task(list)` does
      not clear the poll state; real tools / `kill` / `send_input` do).
 """
 # Gov-ID: hook:pretool-circuit-breaker
-# goal: halt runaway agents mid-turn via STOP files, gate paid ML training on fresh diag receipts, block 4th consecutive CLI guess until --help, and stop manage_task polling loops
+# goal: halt runaway agents mid-turn via STOP files, gate paid ML training on sha256-verified ml-diag-receipt/2 + canonical tools, warn on scratch bypasses, block 4th CLI guess until --help, and stop manage_task polling loops
 # verifier: scripts/hooks/test_pretool_circuit_breaker.py
 # blast_radius: shared
 from __future__ import annotations
@@ -480,13 +489,49 @@ def _extract_envelope(payload: dict[str, Any], dialect: str) -> tuple[str, str, 
     return sid, cwd, transcript_path, tool_name, tool_args
 
 
-def evaluate(
-    payload: dict[str, Any], *, dialect: str = "claude", now: float | None = None
-) -> str | None:
-    """Return a BLOCKED reason string if the tool call must be denied, else None."""
-    now_ts = time.time() if now is None else now
-    sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
+def _telemetry_dir() -> Path:
+    return Path(os.environ.get("TRANSCRIPT_TELEMETRY_DIR", "/tmp/transcript-telemetry"))
 
+
+def _queue_agy_advisory(sid: str, message: str, now_ts: float) -> None:
+    """Queue a one-shot PreInvocation systemMessage for transcript-telemetry-alarm.py (agy)."""
+    if not sid or not message:
+        return
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid[:8])[:32]
+    if not safe:
+        return
+    d = _telemetry_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"pending-advisory-{safe}.json"
+        tmp = d / f".{p.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"ts": now_ts, "message": message}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def _maybe_scratch_bypass(tool_name: str, tool_args: dict[str, Any]) -> bool:
+    """Cheap O(1) pre-filter so normal tool calls never import ml_diag_gate or stat manifests."""
+    if tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit"):
+        fp = str(tool_args.get("Path") or tool_args.get("file_path") or "").lower()
+        return fp.endswith(".py") and "scratch" in fp
+    if tool_name in ("run_command", "Bash"):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        low = cmd.lower()
+        return ("python" in low and ("-c" in cmd or "<<" in cmd)) or ("scratch" in low and ".py" in low)
+    return False
+
+
+def _evaluate_deny(
+    sid: str,
+    cwd: str,
+    transcript_path: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    now_ts: float,
+) -> str | None:
+    """Run all hard-deny circuit breakers and return a BLOCKED reason string, or None."""
     # 1. STOP-file mid-turn circuit breaker (unconditional; never opt-outable).
     stop_reason = check_stop_file(sid, cwd, tool_name=tool_name, tool_args=tool_args)
     if stop_reason:
@@ -502,13 +547,13 @@ def evaluate(
             if ml_deny:
                 return ml_deny
 
-    # Repo opt-out applies only to telemetry-driven heuristic breakers (never STOP or ML spend gate).
+    # Repo opt-out applies only to telemetry-driven heuristic breakers (never STOP, ML spend gate, or manifest checks).
     if cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists():
         return None
 
     sid_key = sid or (Path(transcript_path).stem if transcript_path else "") or "default"
 
-    # 2. Polling circuit breaker (`manage_task(Action="status")` >=2x on same TaskId within 90s).
+    # 3. Polling circuit breaker (`manage_task(Action="status")` >=2x on same TaskId within 90s).
     if tool_name == "manage_task":
         action = unquote_json_str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         task_id = unquote_json_str(tool_args.get("TaskId") or tool_args.get("task_id") or "").strip()
@@ -561,7 +606,7 @@ def evaluate(
             _save_state(sid_key, state)
         return None
 
-    # 3. 3-strike CLI `--help` circuit breaker on shell tools (`run_command` / `Bash`).
+    # 4. 3-strike CLI `--help` circuit breaker on shell tools (`run_command` / `Bash`).
     cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
     clis = extract_tracked_clis(cmd)
     state, existed = _load_state(sid_key)
@@ -601,8 +646,42 @@ def evaluate(
     return None
 
 
+def evaluate_decision(
+    payload: dict[str, Any], *, dialect: str = "claude", now: float | None = None
+) -> tuple[str | None, str | None]:
+    """Return `(deny_reason, advisory)` for a PreToolUse payload.
+
+    At most one of `deny_reason` or `advisory` is non-None; hard denies take precedence.
+    """
+    now_ts = time.time() if now is None else now
+    sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
+
+    deny_reason = _evaluate_deny(sid, cwd, transcript_path, tool_name, tool_args, now_ts)
+    if deny_reason:
+        return deny_reason, None
+
+    if _maybe_scratch_bypass(tool_name, tool_args):
+        from ml_diag_gate import check_canonical_tool_neglect
+
+        advisory = check_canonical_tool_neglect(tool_name, tool_args, cwd=cwd, now=now_ts)
+        if advisory:
+            return None, advisory
+
+    return None, None
+
+
+def evaluate(
+    payload: dict[str, Any], *, dialect: str = "claude", now: float | None = None
+) -> str | None:
+    """Return a BLOCKED reason string if the tool call must be denied, else None."""
+    deny_reason, _ = evaluate_decision(payload, dialect=dialect, now=now)
+    return deny_reason
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="PreToolUse STOP-file, 3-strike CLI --help, and polling circuit breakers.")
+    ap = argparse.ArgumentParser(
+        description="PreToolUse STOP-file, ML diagnostic gate, tool-neglect alarm, 3-strike CLI --help, and polling circuit breakers."
+    )
     ap.add_argument("--dialect", choices=("claude", "agy"), default="claude")
     args = ap.parse_args(argv)
 
@@ -611,7 +690,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
-        deny_reason = evaluate(payload, dialect=args.dialect)
+        now_ts = time.time()
+        deny_reason, advisory = evaluate_decision(payload, dialect=args.dialect, now=now_ts)
     except Exception:  # noqa: BLE001 — fail-open boundary (Constitution P10)
         if args.dialect == "agy":
             print(json.dumps({"decision": "allow"}))
@@ -623,6 +703,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         sys.stderr.write(deny_reason + "\n")
         return 2
+
+    if advisory:
+        if args.dialect == "agy":
+            sid, _, _, _, _ = _extract_envelope(payload, "agy")
+            _queue_agy_advisory(sid, advisory, now_ts)
+            print(json.dumps({"decision": "allow", "reason": advisory}))
+            return 0
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "additionalContext": advisory,
+                    }
+                }
+            )
+        )
+        return 0
 
     if args.dialect == "agy":
         print(json.dumps({"decision": "allow"}))

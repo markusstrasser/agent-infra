@@ -130,7 +130,7 @@
     {
       "id": "circuit_breakers",
       "action": "block",
-      "description": "Mid-turn STOP file, pre-spend ML diagnostic gate, 3-strike CLI --help guard, and manage_task polling breaker",
+      "description": "Mid-turn STOP file, sha256-verified ml-diag-receipt/2 pre-spend gate, canonical-tool neglect detector, 3-strike CLI --help guard, and manage_task polling breaker",
       "hooks": [
         "pretool-circuit-breaker.py"
       ]
