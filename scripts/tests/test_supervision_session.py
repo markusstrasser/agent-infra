@@ -4,30 +4,30 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 
-import supervision_session as ss  # noqa: E402
-import supervision_taxonomy as tax  # noqa: E402
+import supervision_session as ss
+import supervision_taxonomy as tax
 
 
 def _fake_record(**kwargs) -> ss.SessionRecord:
-    defaults = dict(
-        session_id="abc123",
-        project="agent-infra",
-        date="2026-06-28",
-        user_turns=10,
-        by_type={"over_caution": 1, "rediscovery": 0, "error_correction": 0,
-                 "taste_steer": 0, "denial": 0, "repeated_instruction": 0},
-        vector={"raise_autonomy": 1, "reduce_error": 0, "grow_coverage": 0, "amplify_taste": 0},
-        load=3,
-        hooks_shown=2,
-        corrections_after_hooks=1,
-        air=0.5,
-        events=[],
-    )
+    defaults = {
+        "session_id": "abc123",
+        "project": "agent-infra",
+        "date": "2026-06-28",
+        "user_turns": 10,
+        "by_type": {
+            "over_caution": 1, "rediscovery": 0, "error_correction": 0,
+            "taste_steer": 0, "denial": 0, "repeated_instruction": 0,
+        },
+        "vector": {"raise_autonomy": 1, "reduce_error": 0, "grow_coverage": 0, "amplify_taste": 0},
+        "load": 3,
+        "hooks_shown": 2,
+        "corrections_after_hooks": 1,
+        "air": 0.5,
+        "events": [],
+    }
     defaults.update(kwargs)
     return ss.SessionRecord(**defaults)
 
@@ -142,3 +142,142 @@ def test_repeated_instruction_ignores_local_command_stdout():
     assert ss._count_repeated_instructions(
         ["Semax? i will use it", "Semax? i will use it. where can i get it?"]
     ) == 1
+
+
+def _init_agentlogs_db(db_path: Path) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            session_pk INTEGER PRIMARY KEY,
+            vendor TEXT NOT NULL,
+            client TEXT NOT NULL,
+            vendor_session_id TEXT,
+            session_uuid TEXT,
+            project_root TEXT,
+            project_slug TEXT,
+            start_ts TEXT,
+            end_ts TEXT,
+            session_role TEXT
+        );
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            session_pk INTEGER NOT NULL,
+            vendor TEXT NOT NULL,
+            started_at TEXT
+        );
+        CREATE TABLE events (
+            event_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            ts TEXT,
+            kind TEXT NOT NULL,
+            vendor_kind TEXT,
+            role TEXT,
+            text TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_clean_agentlogs_user_text_unwraps_and_filters():
+    wrapped = (
+        "<ADDITIONAL_METADATA>cwd=/tmp</ADDITIONAL_METADATA>\n"
+        "<USER_REQUEST>\nwhy ask? just do it\n</USER_REQUEST>"
+    )
+    assert ss.clean_agentlogs_user_text(wrapped) == "why ask? just do it"
+    assert ss.clean_agentlogs_user_text("<CONTEXT_SUMMARY>prior summary</CONTEXT_SUMMARY>") is None
+    assert ss.clean_agentlogs_user_text("<SYSTEM_MESSAGE>alert</SYSTEM_MESSAGE>") is None
+    assert ss.clean_agentlogs_user_text("The following is a <SYSTEM_MESSAGE> injected") is None
+    assert ss.clean_agentlogs_user_text("<environment_context><cwd>/tmp</cwd></environment_context>") is None
+
+
+def test_analyze_agentlogs_sessions_reads_agy_operator_only(tmp_path: Path):
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    db = tmp_path / "agentlogs.db"
+    _init_agentlogs_db(db)
+    now = datetime.now(UTC).replace(microsecond=0)
+    ts1 = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    ts2 = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    conn = sqlite3.connect(str(db))
+    conn.executemany(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "agy", "antigravity-cli", "s-op-1", "agy:s-op-1", "/Users/alien/Projects/arena", "arena", ts1, ts2, "operator"),
+            (2, "agy", "antigravity-cli", "s-sub-1", "agy:s-sub-1", "/Users/alien/Projects/arena", "arena", ts1, ts2, "subagent"),
+            (3, "agy", "antigravity-cli", "s-disp-1", "agy:s-disp-1", "/Users/alien/Projects/arena", "arena", ts1, ts2, "dispatch"),
+            (
+                4,
+                "agy",
+                "antigravity-cli",
+                "s-wt-1",
+                "agy:s-wt-1",
+                "/Users/alien/Projects/genome-engine/.claude/worktrees/codex-ge-ingest",
+                "codex-ge-ingest",
+                ts1,
+                ts2,
+                "operator",
+            ),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO runs VALUES (?, ?, ?, ?)",
+        [
+            ("r1", 1, "agy", ts1),
+            ("r2", 2, "agy", ts1),
+            ("r3", 3, "agy", ts1),
+            ("r4", 4, "agy", ts1),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("e1", "r1", 1, ts1, "user_message", "USER_INPUT", "user", "<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA><USER_REQUEST>why ask? just do it</USER_REQUEST>"),
+            ("e2", "r1", 2, ts2, "user_message", "USER_INPUT", "user", "<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>"),
+            ("e3", "r1", 3, ts2, "user_message", "USER_INPUT", "user", "<SYSTEM_MESSAGE>sys</SYSTEM_MESSAGE>"),
+            ("e4", "r1", 4, ts2, "user_message", "USER_INPUT", "user", "run the benchmarks"),
+            ("e5", "r2", 1, ts1, "user_message", "USER_INPUT", "user", "why ask?"),
+            ("e6", "r3", 1, ts1, "user_message", "USER_INPUT", "user", "no, that's wrong"),
+            ("e7", "r4", 1, ts1, "user_message", "USER_INPUT", "user", "no, that's wrong"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    since = datetime.now() - timedelta(days=1)
+    records = ss.analyze_agentlogs_sessions(since, vendors=("agy",), db_path=db)
+    assert len(records) == 2
+    by_id = {r.session_id: r for r in records}
+    assert set(by_id) == {"agy:s-op-1", "agy:s-wt-1"}
+
+    r_arena = by_id["agy:s-op-1"]
+    assert r_arena.vendor == "agy"
+    assert r_arena.project == "arena"
+    assert r_arena.user_turns == 2  # skipped CONTEXT_SUMMARY and SYSTEM_MESSAGE
+    assert r_arena.by_type["over_caution"] == 1
+    assert r_arena.vector["raise_autonomy"] == 1
+
+    r_ge = by_id["agy:s-wt-1"]
+    assert r_ge.project == "genome-engine"  # normalized from worktree root
+    assert r_ge.by_type["error_correction"] == 1
+
+    # Project filter + fail-open missing DB
+    filtered = ss.analyze_agentlogs_sessions(since, vendors=("agy",), project="arena", db_path=db)
+    assert [r.session_id for r in filtered] == ["agy:s-op-1"]
+    assert ss.analyze_agentlogs_sessions(since, vendors=("agy",), db_path=tmp_path / "missing.db") == []
+
+
+def test_build_report_by_vendor_and_agy_hook_warning_suppression():
+    from datetime import datetime
+
+    agy_records = [_fake_record(session_id=f"a{i}", hooks_shown=0, air=None, vendor="agy") for i in range(6)]
+    report = ss.build_report(agy_records, days=7, since=datetime(2026, 6, 28), project_filter=None)
+    assert report["by_vendor"]["agy"]["sessions"] == 6
+    assert report["metric_integrity"]["hooks_visibility_ok"] is True

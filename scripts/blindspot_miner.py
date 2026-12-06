@@ -32,17 +32,37 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import supervision_taxonomy as tax
 from common.transcript_text import is_harness_injected
 
 PROJECTS = Path.home() / ".claude" / "projects"
+AGENTLOGS_DB = Path.home() / ".claude" / "agentlogs.db"
 
 SKIP = re.compile(
     r"^(<task-notification>|<command-name>|<command-message>|Base directory for this skill:|Stop hook feedback:|<system-reminder>)",
+    re.IGNORECASE,
+)
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_AGY_META_TAG_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+_AGENTLOGS_SKIP_RE = re.compile(
+    r"^(?:<(?:CONTEXT_SUMMARY|SYSTEM_MESSAGE|environment_context|INSTRUCTIONS|permissions instructions"
+    r"|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|app-context"
+    r"|codex_delegation|codex_internal_context|subagent_notification|heartbeat|turn_aborted"
+    r"|teammate-message|cross-session-message|agent-message|local-command-|task-notification"
+    r"|system-reminder|skill|hook_prompt)\b"
+    r"|The following is a <(?:SYSTEM_MESSAGE|CONTEXT_SUMMARY)>"
+    r"|# AGENTS\.md instructions for "
+    r"|Another Claude session sent a message"
+    r"|\[Request interrupted by user"
+    r"|\[SYSTEM NOTIFICATION)",
     re.IGNORECASE,
 )
 
@@ -80,7 +100,103 @@ def recent_sessions(days: int) -> list[Path]:
     return out
 
 
-def gather_candidates(days: int) -> list[dict]:
+def _clean_agentlogs_text(text: str | None) -> str | None:
+    if not text or not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or _AGENTLOGS_SKIP_RE.match(raw):
+        return None
+    cleaned = _AGY_META_TAG_RE.sub("", raw).strip()
+    matches = [m.group(1).strip() for m in _AGY_USER_REQUEST_RE.finditer(cleaned) if m.group(1).strip()]
+    if matches:
+        cleaned = "\n".join(matches)
+    cleaned = cleaned.strip()
+    if not cleaned or _AGENTLOGS_SKIP_RE.match(cleaned) or SKIP.match(cleaned):
+        return None
+    return cleaned
+
+
+def _normalize_agentlogs_project(project_slug: str | None, project_root: str | None) -> str:
+    if project_root:
+        m = re.search(r"/Projects/([^/]+)/\.claude/worktrees/", project_root)
+        if m:
+            return m.group(1)
+    if project_slug:
+        return project_slug
+    if project_root:
+        m = re.search(r"/Projects/([^/]+)", project_root)
+        if m:
+            return m.group(1)
+        return Path(project_root).name or "unknown"
+    return "unknown"
+
+
+def _gather_agentlogs_candidates(
+    days: int,
+    *,
+    vendors: tuple[str, ...] = ("agy",),
+    db_path: Path | None = None,
+) -> list[dict]:
+    path = db_path if db_path is not None else AGENTLOGS_DB
+    if not vendors or not path.is_file():
+        return []
+    cutoff_iso = (
+        (datetime.now(UTC) - timedelta(days=days))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    placeholders = ",".join("?" for _ in vendors)
+    query = f"""
+        SELECT
+            COALESCE(s.vendor_session_id, s.session_uuid, CAST(s.session_pk AS TEXT)),
+            s.vendor,
+            s.project_slug,
+            s.project_root,
+            COALESCE(e.ts, s.start_ts, ''),
+            e.text
+        FROM sessions s
+        JOIN runs r ON r.session_pk = s.session_pk
+        JOIN events e ON e.run_id = r.run_id
+        WHERE s.vendor IN ({placeholders})
+          AND s.session_role = 'operator'
+          AND COALESCE(s.end_ts, s.start_ts) >= ?
+          AND COALESCE(e.ts, s.end_ts, s.start_ts) >= ?
+          AND e.role = 'user'
+          AND e.kind IN ('user_message', 'message')
+          AND COALESCE(e.vendor_kind, '') NOT IN ('meta_injected', 'compact_summary')
+        ORDER BY COALESCE(e.ts, ''), e.seq
+    """
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = conn.execute(query, (*vendors, cutoff_iso, cutoff_iso)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+    out: list[dict] = []
+    for raw_sid, vendor, project_slug, project_root, ts, raw_text in rows:
+        t = _clean_agentlogs_text(raw_text)
+        if not t or not tax.PREFILTER.search(t[:300] + t[-200:]):
+            continue
+        sid = str(raw_sid or "")
+        if sid.startswith(f"{vendor}:"):
+            sid = sid[len(vendor) + 1:]
+        project = _normalize_agentlogs_project(project_slug, project_root)
+        out.append({
+            "session": f"{vendor}:{sid[:8]}",
+            "project": project,
+            "vendor": str(vendor),
+            "date": str(ts)[:10],
+            "text": t,
+            "lead": (t[:250] + " ¦ " + t[-200:]),
+        })
+    return out
+
+
+def gather_candidates(days: int, *, db_path: Path | None = None) -> list[dict]:
     cands = []
     for j in recent_sessions(days):
         project = j.parent.name.replace("-Users-alien-Projects-", "")
@@ -98,12 +214,13 @@ def gather_candidates(days: int) -> list[dict]:
                     if not t or not tax.PREFILTER.search(t[:300] + t[-200:]):
                         continue
                     cands.append({
-                        "session": j.stem[:8], "project": project,
+                        "session": j.stem[:8], "project": project, "vendor": "claude",
                         "date": (obj.get("timestamp") or "")[:10],
                         "text": t, "lead": (t[:250] + " ¦ " + t[-200:]),
                     })
         except OSError:
             continue
+    cands.extend(_gather_agentlogs_candidates(days, vendors=("agy",), db_path=db_path))
     return cands
 
 
@@ -135,7 +252,7 @@ def score(cands: list[dict]) -> list[dict]:
 
 
 def render(flags: list[dict], days: int, n_cands: int) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
     L = [f"# Blindspot misses — {stamp} (last {days}d)", ""]
     if not flags:
         L.append(f"_No correction flags in {n_cands} candidate messages. If the window had real "
@@ -158,7 +275,9 @@ def render(flags: list[dict], days: int, n_cands: int) -> str:
         L.append(f"- **{dir_label.get(d, d)}** — {n}  ({types})")
     L.append("")
     by_proj = Counter(f["project"] for f in flags)
-    L.append("By project: " + ", ".join(f"{p}={n}" for p, n in by_proj.most_common()) + "\n")
+    L.append("By project: " + ", ".join(f"{p}={n}" for p, n in by_proj.most_common()))
+    by_vendor = Counter(f.get("vendor", "claude") for f in flags)
+    L.append("By vendor: " + ", ".join(f"{v}={n}" for v, n in by_vendor.most_common()) + "\n")
     L.append("Top flags (sorted by confidence):\n")
     for f in flags[:25]:
         snip = re.sub(r"\s+", " ", f["text"])[:130]

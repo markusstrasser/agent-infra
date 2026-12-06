@@ -19,16 +19,19 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import supervision_taxonomy as tax
 from common.paths import PROJECTS_DIR
+
 from config import extract_project_name
 
-import supervision_taxonomy as tax
+AGENTLOGS_DB = Path.home() / ".claude" / "agentlogs.db"
 
 SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>", re.IGNORECASE)
 SYSTEM_INJECTED_RE = re.compile(
@@ -37,6 +40,24 @@ SYSTEM_INJECTED_RE = re.compile(
     r"|Stop hook feedback:"
     r"|Uncommitted changes:"
     r"|You MUST call)",
+)
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_AGY_META_TAG_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+_AGENTLOGS_SKIP_RE = re.compile(
+    r"^(?:<(?:CONTEXT_SUMMARY|SYSTEM_MESSAGE|environment_context|INSTRUCTIONS|permissions instructions"
+    r"|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|app-context"
+    r"|codex_delegation|codex_internal_context|subagent_notification|heartbeat|turn_aborted"
+    r"|teammate-message|cross-session-message|agent-message|local-command-|task-notification"
+    r"|system-reminder|skill|hook_prompt)\b"
+    r"|The following is a <(?:SYSTEM_MESSAGE|CONTEXT_SUMMARY)>"
+    r"|# AGENTS\.md instructions for "
+    r"|Another Claude session sent a message"
+    r"|\[Request interrupted by user"
+    r"|\[SYSTEM NOTIFICATION)",
+    re.IGNORECASE,
 )
 
 
@@ -64,12 +85,14 @@ class SessionRecord:
     corrections_after_hooks: int
     air: float | None
     events: list[SupervisionEvent] = field(default_factory=list)
+    vendor: str = "claude"
 
     def to_kpi_dict(self) -> dict[str, Any]:
         """JSON-serializable session row (no per-event detail — KPI JSONL)."""
         return {
             "session_id": self.session_id,
             "project": self.project,
+            "vendor": self.vendor,
             "date": self.date,
             "user_turns": self.user_turns,
             "by_type": self.by_type,
@@ -211,6 +234,230 @@ def filter_by_start_date(records: list[SessionRecord], since: datetime) -> list[
     return [r for r in records if r.date and since_str <= r.date <= today_str]
 
 
+def clean_agentlogs_user_text(text: str | None) -> str | None:
+    """Extract operator-authored text from an agentlogs.db user event.
+
+    Strips Antigravity <USER_REQUEST>/<ADDITIONAL_METADATA> envelopes and drops
+    <CONTEXT_SUMMARY>/<SYSTEM_MESSAGE>/harness-injected frames.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    if _AGENTLOGS_SKIP_RE.match(raw):
+        return None
+    cleaned = _AGY_META_TAG_RE.sub("", raw).strip()
+    matches = [m.group(1).strip() for m in _AGY_USER_REQUEST_RE.finditer(cleaned) if m.group(1).strip()]
+    if matches:
+        cleaned = "\n".join(matches)
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return None
+    if _AGENTLOGS_SKIP_RE.match(cleaned):
+        return None
+    if SYSTEM_REMINDER_RE.search(cleaned[:100]) or SYSTEM_INJECTED_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def _normalize_agentlogs_project(project_slug: str | None, project_root: str | None) -> str:
+    """Resolve worktree-scoped project roots back to their parent repo name."""
+    if project_root:
+        m = re.search(r"/Projects/([^/]+)/\.claude/worktrees/", project_root)
+        if m:
+            return m.group(1)
+    if project_slug:
+        return project_slug
+    if project_root:
+        m = re.search(r"/Projects/([^/]+)", project_root)
+        if m:
+            return m.group(1)
+        return Path(project_root).name or "unknown"
+    return "unknown"
+
+
+def _to_utc_iso(dt: datetime) -> str:
+    dt = dt.astimezone(UTC)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def analyze_agentlogs_sessions(
+    since: datetime,
+    until: datetime | None = None,
+    *,
+    vendors: tuple[str, ...] = ("agy",),
+    project: str | None = None,
+    db_path: Path | None = None,
+) -> list[SessionRecord]:
+    """Read-only supervision analysis over operator sessions in ~/.claude/agentlogs.db.
+
+    Covers vendors such as `agy` and `codex` (which do not live under ~/.claude/projects).
+    Fails open returning [] if the database is absent or unreadable.
+    """
+    if not vendors:
+        return []
+    path = db_path if db_path is not None else AGENTLOGS_DB
+    if not path.is_file():
+        return []
+
+    since_iso = _to_utc_iso(since)
+    until_iso = (
+        _to_utc_iso(until)
+        if until is not None
+        else _to_utc_iso(datetime.now(UTC) + timedelta(seconds=2))
+    )
+    placeholders = ",".join("?" for _ in vendors)
+
+    query = f"""
+        SELECT
+            s.session_pk,
+            COALESCE(
+                s.session_uuid,
+                s.vendor || ':' || COALESCE(s.vendor_session_id, CAST(s.session_pk AS TEXT))
+            ) AS session_id,
+            s.vendor,
+            s.project_slug,
+            s.project_root,
+            s.start_ts,
+            e.ts,
+            e.text
+        FROM sessions s
+        JOIN runs r ON r.session_pk = s.session_pk
+        JOIN events e ON e.run_id = r.run_id
+        WHERE s.vendor IN ({placeholders})
+          AND s.session_role = 'operator'
+          AND COALESCE(s.end_ts, s.start_ts) >= ?
+          AND (s.start_ts IS NULL OR s.start_ts <= ?)
+          AND e.role = 'user'
+          AND e.kind IN ('user_message', 'message')
+          AND COALESCE(e.vendor_kind, '') NOT IN ('meta_injected', 'compact_summary')
+        ORDER BY s.session_pk, COALESCE(e.ts, ''), e.seq
+    """
+
+    grouped: dict[int, dict[str, Any]] = {}
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = conn.execute(query, (*vendors, since_iso, until_iso)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+    proj_filter_low = project.lower() if project else None
+    for session_pk, session_id, vendor, project_slug, project_root, start_ts, ev_ts, raw_text in rows:
+        # Filter individual events to the active window so long-lived sessions
+        # don't recount turns from prior weeks.
+        eff_ts = ev_ts or start_ts
+        if eff_ts and (eff_ts < since_iso or eff_ts > until_iso):
+            continue
+        norm_proj = _normalize_agentlogs_project(project_slug, project_root)
+        if proj_filter_low and norm_proj.lower() != proj_filter_low:
+            continue
+        cleaned = clean_agentlogs_user_text(raw_text)
+        if not cleaned:
+            continue
+        bucket = grouped.setdefault(
+            int(session_pk),
+            {
+                "session_id": str(session_id),
+                "vendor": str(vendor),
+                "project": norm_proj,
+                "first_ts": eff_ts or start_ts,
+                "messages": [],
+            },
+        )
+        if eff_ts and (bucket["first_ts"] is None or eff_ts < bucket["first_ts"]):
+            bucket["first_ts"] = eff_ts
+        bucket["messages"].append(cleaned)
+
+    records: list[SessionRecord] = []
+    for data in grouped.values():
+        messages: list[str] = data["messages"]
+        if not messages:
+            continue
+        by_type: dict[str, int] = {t.id: 0 for t in tax.TAXONOMY}
+        events: list[SupervisionEvent] = []
+        for turn_idx, text in enumerate(messages, 1):
+            m = tax.classify_regex(text)
+            if m is not None:
+                by_type[m.type_id] += 1
+                events.append(SupervisionEvent(
+                    turn=turn_idx,
+                    type_id=m.type_id,
+                    direction=m.direction.value,
+                    method=m.method,
+                    score=m.score,
+                    evidence=m.evidence,
+                    text_preview=text[:240],
+                ))
+
+        by_type["repeated_instruction"] = _count_repeated_instructions(messages)
+        vector = tax.empty_vector()
+        for type_id, n in by_type.items():
+            tax.add_to_vector(vector, type_id, n)
+
+        first_ts = data["first_ts"]
+        records.append(SessionRecord(
+            session_id=data["session_id"],
+            project=data["project"],
+            date=str(first_ts)[:10] if first_ts else None,
+            user_turns=len(messages),
+            by_type=by_type,
+            vector=vector,
+            load=tax.gross_load(by_type, by_type=True),
+            hooks_shown=0,
+            corrections_after_hooks=0,
+            air=None,
+            events=events,
+            vendor=data["vendor"],
+        ))
+
+    records.sort(key=lambda r: (r.date or "", r.session_id))
+    return records
+
+
+def load_unified_sessions(
+    since: datetime,
+    until: datetime | None = None,
+    *,
+    project: str | None = None,
+    vendors: tuple[str, ...] = ("claude", "agy", "codex"),
+    db_path: Path | None = None,
+) -> list[SessionRecord]:
+    """Merge Claude JSONL sessions (full hook/AIR fidelity) with agentlogs.db sessions."""
+    records: list[SessionRecord] = []
+    seen_ids: set[str] = set()
+
+    if "claude" in vendors and PROJECTS_DIR.is_dir():
+        paths = find_sessions_by_date(since, until)
+        if project:
+            proj_low = project.lower()
+            paths = [p for p in paths if extract_project_name(p.parent.name).lower() == proj_low]
+        claude_records: list[SessionRecord] = []
+        for path in paths:
+            try:
+                claude_records.append(analyze_session(path))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        for rec in filter_by_start_date(claude_records, since):
+            records.append(rec)
+            seen_ids.add(rec.session_id)
+
+    db_vendors = tuple(v for v in vendors if v != "claude")
+    if db_vendors:
+        for rec in analyze_agentlogs_sessions(
+            since, until, vendors=db_vendors, project=project, db_path=db_path,
+        ):
+            if rec.session_id not in seen_ids:
+                records.append(rec)
+                seen_ids.add(rec.session_id)
+
+    records.sort(key=lambda r: (r.date or "", r.session_id))
+    return records
+
+
 def aggregate_vector(records: list[SessionRecord]) -> dict[str, int]:
     agg = tax.empty_vector()
     for r in records:
@@ -279,11 +526,20 @@ def build_report(
     total_after = sum(r.corrections_after_hooks for r in air_sessions)
 
     metric_warnings: list[str] = []
-    if len(records) >= 5 and total_hooks == 0:
+    claude_records = [r for r in records if getattr(r, "vendor", "claude") == "claude"]
+    if len(claude_records) >= 5 and total_hooks == 0:
         metric_warnings.append(
             "hooks_shown=0 across analyzed sessions — AIR and hook-effectiveness "
             "metrics may be silently zero (check hook_success events in agentlogs)"
         )
+
+    by_vendor: dict[str, dict[str, int]] = {}
+    for r in records:
+        v = getattr(r, "vendor", "claude") or "claude"
+        slot = by_vendor.setdefault(v, {"sessions": 0, "user_turns": 0, "correction_events": 0})
+        slot["sessions"] += 1
+        slot["user_turns"] += r.user_turns
+        slot["correction_events"] += tax.objective_event_count(r.by_type)
 
     examples: list[dict[str, Any]] = []
     for r in sorted(records, key=lambda x: -x.load):
@@ -339,6 +595,7 @@ def build_report(
             "warnings": metric_warnings,
         },
         "by_project_vector": dict(by_project),
+        "by_vendor": by_vendor,
         "top_sessions": [
             {
                 "session_id": r.session_id[:12],
@@ -406,15 +663,13 @@ def _substantive_for_repeat_check(message: str) -> bool:
         return False
     if stripped.startswith("<system-reminder>"):
         return False
-    if re.match(r"^\[Image:", stripped, re.I):
+    if re.match(r"^\[Image:", stripped, re.IGNORECASE):
         return False
     if stripped.startswith(
         ("<teammate-message", "<local-command-stdout", "<local-command-caveat")
     ):
         return False
-    if stripped.startswith("Another Claude session sent a message"):
-        return False
-    return True
+    return not stripped.startswith("Another Claude session sent a message")
 
 
 def _count_repeated_instructions(messages: list[str], window: int = 5) -> int:

@@ -15,7 +15,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 
-import supervision_taxonomy as tax  # noqa: E402
+import supervision_taxonomy as tax
 
 # (message, expected_type or None, expected_direction or None)
 CASES = [
@@ -105,3 +105,80 @@ def test_single_source_no_duplicated_regex_in_consumers():
 def test_gross_load_is_weighted():
     counts = {"over_caution": 1, "denial": 1}  # weights 3 + 2
     assert tax.gross_load(counts, by_type=True) == 5
+
+
+def test_blindspot_miner_gathers_agy_operator_candidates(tmp_path: Path, monkeypatch):
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    import blindspot_miner as bm
+
+    empty_projects = tmp_path / "claude-projects"
+    empty_projects.mkdir()
+    monkeypatch.setattr(bm, "PROJECTS", empty_projects)
+
+    db = tmp_path / "agentlogs.db"
+    now = datetime.now(UTC).replace(microsecond=0)
+    ts = (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            session_pk INTEGER PRIMARY KEY,
+            vendor TEXT NOT NULL,
+            vendor_session_id TEXT,
+            session_uuid TEXT,
+            project_root TEXT,
+            project_slug TEXT,
+            start_ts TEXT,
+            end_ts TEXT,
+            session_role TEXT
+        );
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            session_pk INTEGER NOT NULL
+        );
+        CREATE TABLE events (
+            event_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            ts TEXT,
+            kind TEXT NOT NULL,
+            vendor_kind TEXT,
+            role TEXT,
+            text TEXT
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "agy", "abcd1234-9999", "agy:abcd1234-9999", "/Users/alien/Projects/arena", "arena", ts, ts, "operator"),
+            (2, "agy", "sub99999", "agy:sub99999", "/Users/alien/Projects/arena", "arena", ts, ts, "subagent"),
+        ],
+    )
+    conn.executemany("INSERT INTO runs VALUES (?, ?)", [("r1", 1), ("r2", 2)])
+    conn.executemany(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "e1", "r1", 1, ts, "user_message", "USER_INPUT", "user",
+                "<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA><USER_REQUEST>why didn't you check the docs?</USER_REQUEST>",
+            ),
+            ("e2", "r1", 2, ts, "user_message", "USER_INPUT", "user", "<CONTEXT_SUMMARY>why didn't you check?</CONTEXT_SUMMARY>"),
+            ("e3", "r1", 3, ts, "user_message", "USER_INPUT", "user", "<SYSTEM_MESSAGE>why didn't you check?</SYSTEM_MESSAGE>"),
+            ("e4", "r2", 1, ts, "user_message", "USER_INPUT", "user", "why didn't you check the docs?"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    cands = bm.gather_candidates(7, db_path=db)
+    assert len(cands) == 1
+    assert cands[0]["vendor"] == "agy"
+    assert cands[0]["project"] == "arena"
+    assert cands[0]["session"] == "agy:abcd1234"
+    assert cands[0]["text"] == "why didn't you check the docs?"
+
+    # Fail-open when DB is absent
+    assert bm.gather_candidates(7, db_path=tmp_path / "missing.db") == []
