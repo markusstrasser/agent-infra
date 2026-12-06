@@ -506,24 +506,54 @@ def _extract_envelope(payload: dict[str, Any], dialect: str) -> tuple[str, str, 
     return sid, cwd, transcript_path, tool_name, tool_args
 
 
+def _extract_workspace_cwd(payload: dict[str, Any]) -> str:
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str):
+        return ws[0]
+    return ""
+
+
 def _telemetry_dir() -> Path:
     return Path(os.environ.get("TRANSCRIPT_TELEMETRY_DIR", "/tmp/transcript-telemetry"))
 
 
 def _queue_agy_advisory(sid: str, message: str, now_ts: float) -> None:
-    """Queue a one-shot PreInvocation systemMessage for transcript-telemetry-alarm.py (agy)."""
-    if not sid or not message:
+    """Append a one-shot TOOL-NEGLECT PreInvocation advisory for transcript-telemetry-alarm.py (agy)."""
+    if not sid or not message or not message.startswith("TOOL-NEGLECT ALARM:"):
         return
     safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid[:8])[:32]
     if not safe:
         return
     d = _telemetry_dir()
     try:
-        d.mkdir(parents=True, exist_ok=True)
-        p = d / f"pending-advisory-{safe}.json"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        p = d / f"pending-advisory-{safe}.jsonl"
+        if p.is_symlink():
+            return
+        existing_lines: list[str] = []
+        if p.is_file():
+            existing_lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        entry = json.dumps({"ts": now_ts, "message": message[:1200]}, ensure_ascii=False)
+        existing_lines.append(entry)
+        kept = existing_lines[-4:]
         tmp = d / f".{p.name}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps({"ts": now_ts, "message": message}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
         tmp.replace(p)
+    except OSError:
+        pass
+
+
+def _log_hook_error(exc: BaseException, dialect: str) -> None:
+    """Record unexpected fail-open hook exceptions to a local diagnostic log (never stdout/stderr)."""
+    try:
+        d = _state_dir()
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log_path = d / "hook-errors.log"
+        if log_path.is_symlink():
+            return
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} dialect={dialect} {type(exc).__name__}: {exc}\n"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line[:500])
     except OSError:
         pass
 
@@ -543,6 +573,7 @@ def _maybe_scratch_bypass(tool_name: str, tool_args: dict[str, Any]) -> bool:
 def _evaluate_deny(
     sid: str,
     cwd: str,
+    workspace_cwd: str,
     transcript_path: str,
     tool_name: str,
     tool_args: dict[str, Any],
@@ -560,7 +591,7 @@ def _evaluate_deny(
         if "modal" in ml_cmd.lower():
             from ml_diag_gate import check_ml_spend_gate
 
-            ml_deny = check_ml_spend_gate(ml_cmd, cwd=cwd, now=now_ts)
+            ml_deny = check_ml_spend_gate(ml_cmd, cwd=cwd, workspace_cwd=workspace_cwd, now=now_ts)
             if ml_deny:
                 return ml_deny
 
@@ -720,15 +751,18 @@ def evaluate_decision(
     """
     now_ts = time.time() if now is None else now
     sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
+    workspace_cwd = _extract_workspace_cwd(payload)
 
-    deny_reason = _evaluate_deny(sid, cwd, transcript_path, tool_name, tool_args, now_ts)
+    deny_reason = _evaluate_deny(sid, cwd, workspace_cwd, transcript_path, tool_name, tool_args, now_ts)
     if deny_reason:
         return deny_reason, None
 
     if _maybe_scratch_bypass(tool_name, tool_args):
         from ml_diag_gate import check_canonical_tool_neglect
 
-        advisory = check_canonical_tool_neglect(tool_name, tool_args, cwd=cwd, now=now_ts)
+        advisory = check_canonical_tool_neglect(
+            tool_name, tool_args, cwd=cwd, workspace_cwd=workspace_cwd, now=now_ts
+        )
         if advisory:
             return None, advisory
 
@@ -757,7 +791,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = {}
         now_ts = time.time()
         deny_reason, advisory = evaluate_decision(payload, dialect=args.dialect, now=now_ts)
-    except Exception:  # noqa: BLE001 — fail-open boundary (Constitution P10)
+    except Exception as exc:  # noqa: BLE001 — fail-open boundary (Constitution P10)
+        _log_hook_error(exc, args.dialect)
         if args.dialect == "agy":
             print(json.dumps({"decision": "allow"}))
         return 0

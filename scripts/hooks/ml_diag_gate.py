@@ -1,30 +1,32 @@
 """ml_diag_gate.py — Pre-Spend ML Diagnostic Gate (`ml-diag-receipt/2`) & Canonical-Tool Neglect Detector.
 
-Stdlib-only, zero-LLM, zero-subprocess, fail-open on internal/IO/parse errors.
+Stdlib-only, zero-LLM, zero-subprocess, Python 3.9+ compatible.
 Imported lazily by `pretool-circuit-breaker.py` so both Claude Code (`--dialect claude`)
 and Antigravity (`--dialect agy`) enforce both gates with zero extra process spawn.
 
 1. Pre-Spend ML Diagnostic Gate (`ml-diag-receipt/2`, Fable #105):
    Intercepts live paid Modal ML training launches (`modal run` targeting a training
    script/module such as `modal_ppo.py` or `train*.py` without `--dry-run`, `--eval-only`,
-   `--allow-unverified-smoke`/`--smoke`, or `--max-dollars <= 0.50`) and requires a fresh
+   `--allow-unverified-smoke`/`--smoke`, or `0 < --max-dollars <= 0.50`) and requires a fresh
    (<48h) machine-written JSON receipt keyed by `(git_sha, config_hash)`
-   (`diag-receipt-<sha>-<cfg>.json`, scanning newest matching `diag-receipt-*.json` in
-   `~/.cache/<project>/` or repo-local cache) with cryptographically verified evidence:
+   (`diag-receipt-<sha>-<cfg>.json`, scanning `diag-receipt-*.json` in `~/.cache/<project>/`
+   or repo-local cache) with cryptographically verified evidence:
      - `schema_version == "ml-diag-receipt/2"` (v1 self-attested booleans rejected)
-     - `git_sha` (7-40 hex chars) and `config_hash` (4-64 hex/slug chars)
+     - `git_sha` (7-40 hex chars, matching repo `.git/HEAD` prefix when HEAD is resolvable)
+     - `config_hash` (4-64 hex/slug chars; must match `--run-id`/`--config-hash` when passed)
      - `created_utc` (ISO-8601 UTC, <48h old, not >5m in the future)
-     - `evidence.diagnose_report`: `{path, sha256}` — real non-empty file matching 64-hex SHA-256
-     - `evidence.eval_report`: `{path, sha256}` — real non-empty file matching 64-hex SHA-256
+     - `evidence.diagnose_report` & `evidence.eval_report`: distinct real non-empty JSON
+       objects on disk matching 64-hex SHA-256 digests (max 8 entries, 16 MiB/file, 32 MiB total)
      - `prereg`: `{hypothesis, min_delta, kill_threshold}` — all non-empty, non-placeholder
      - `frontier_refs`: non-empty list of verified arXiv/DOI/URL/memo/existing-file refs
      - zero `NaN`/`±Inf` floats anywhere and zero `null` values in `metrics`
+   Corrupt, non-dict, oversized, or deeply-nested receipts are DENIED (never treated as pass).
    Also hard-denies live paid training launches if any `required_before_paid: true` tool in
    the repo's optional `tools/canonical_tools.json` (or `.claude/canonical-tools.json`) is stale.
 
 2. Canonical-Tool Neglect & Scratch-Bypass Detector:
    Reads optional repo-local `tools/canonical_tools.json` or `.claude/canonical-tools.json`.
-   On repos without a manifest: zero-cost no-op.
+   On repos without a manifest: zero-cost no-op. Fails open on malformed manifest JSON/regex.
    On `write_file`/`edit_file` to `scratch/*.py` (including brain scratch dirs) or
    `run_command`/`Bash` inline `python -c` / heredoc / scratch redirection matching
    `scratch_bypass_patterns` while a canonical tool is stale/unused: emits a loud
@@ -44,11 +46,18 @@ import math
 import os
 import re
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from cli_breaker_lib import _parse_segment_cli, _split_segments, resolve_project_slug
+from cli_breaker_lib import (
+    _parse_segment_cli,
+    _split_segments,
+    _unwrap_prefixes,
+    resolve_git_head_sha,
+    resolve_project_slug,
+    unquote_json_str,
+)
 
 SCHEMA_VERSION = "ml-diag-receipt/2"
 LEGACY_SCHEMA_VERSION = "ml-diag-receipt/1"
@@ -61,7 +70,14 @@ CANONICAL_MANIFEST_RELPATHS: tuple[str, ...] = (
 MAX_RECEIPT_AGE_S = 48 * 3600
 MAX_FUTURE_SKEW_S = 300
 MAX_CHEAP_SMOKE_DOLLARS = 0.50
-MAX_EVIDENCE_BYTES = 100 * 1024 * 1024
+MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+MAX_RECEIPT_CANDIDATES = 20
+MAX_EVIDENCE_ENTRIES = 8
+MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_EVIDENCE_BYTES = 32 * 1024 * 1024
+MAX_MANIFEST_PATTERNS = 32
+MAX_PATTERN_LEN = 256
+MAX_SNIPPET_CHARS = 65_536
 DEFAULT_TOOL_MAX_AGE_HOURS = 48.0
 MIN_HYPOTHESIS_LEN = 8
 
@@ -89,11 +105,6 @@ _NAMED_MEMO_REF_RE = re.compile(
 _EXPLICIT_PATH_PREFIXES = ("/", "~/", "./", "../")
 _REL_MEMO_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+\.(?:md|json|txt|pdf)$", re.IGNORECASE)
 
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_SIMPLE_WRAPPERS = frozenset({"!", "command", "exec", "export", "nohup", "caffeinate", "hcloud-env"})
-_UV_VALUE_FLAGS = frozenset(
-    {"--project", "--directory", "--python", "-p", "--with", "--with-editable", "--env-file", "-C"}
-)
 _PY_VALUE_FLAGS = frozenset({"-W", "-X"})
 _PY_HEREDOC_RE = re.compile(r"\bpython(?:\d+(?:\.\d+)*)?\b[^\n;|&]*<<", re.IGNORECASE)
 _SCRATCH_REDIR_RE = re.compile(
@@ -137,6 +148,15 @@ _NON_TRAIN_TOKENS = frozenset(
         "test",
         "tests",
         "lint",
+        "report",
+        "reports",
+        "summary",
+        "analyze",
+        "analysis",
+        "plot",
+        "viewer",
+        "replay",
+        "convert",
     }
 )
 
@@ -204,15 +224,17 @@ def sha256_file(path: Path) -> str:
 def receipt_filename(git_sha: str, config_hash: str) -> str:
     """Return canonical collision-free receipt filename `diag-receipt-<sha>-<cfg>.json`."""
     sha_clean = re.sub(r"[^0-9a-fA-F]", "", git_sha)[:12] or "unknown"
-    cfg_clean = re.sub(r"[^A-Za-z0-9._-]", "", config_hash)[:16] or "default"
+    cfg_clean = re.sub(r"[^A-Za-z0-9._-]", "", config_hash)[:64] or "default"
     return f"{RECEIPT_PREFIX}{sha_clean}-{cfg_clean}{RECEIPT_SUFFIX}"
 
 
 def receipt_path_for(project: str, git_sha: str, config_hash: str, *, cache_dir: Path | None = None) -> Path:
     """Return canonical keyed receipt path `~/.cache/<project>/diag-receipt-<sha>-<cfg>.json`."""
-    base = cache_dir if cache_dir is not None else Path(
-        os.environ.get("ML_DIAG_CACHE_DIR", str(Path.home() / ".cache"))
-    ).expanduser()
+    base = (
+        cache_dir
+        if cache_dir is not None
+        else Path(os.environ.get("ML_DIAG_CACHE_DIR", str(Path.home() / ".cache"))).expanduser()
+    )
     return base / project / receipt_filename(git_sha, config_hash)
 
 
@@ -261,8 +283,8 @@ def is_training_modal_target(func_ref: str, *, is_module: bool = False) -> bool:
 
     if not leaf_toks:
         return False
-    # Leading non-training verb (`eval_ppo.py`, `diagnose_ppo.py`, `test_train.py`) always allowed.
-    if leaf_toks[0] in _NON_TRAIN_TOKENS:
+    # Leading or trailing non-training verb/noun (`eval_ppo.py`, `ppo_eval.py`, `distill_report.py`) always allowed.
+    if leaf_toks[0] in _NON_TRAIN_TOKENS or leaf_toks[-1] in _NON_TRAIN_TOKENS:
         return False
     return _matches_train(leaf_toks)
 
@@ -349,8 +371,10 @@ def _parse_dollar_float(raw: str) -> float | None:
 
 
 def has_cheap_or_dry_bypass(script_args: list[str]) -> bool:
-    """Return True if `script_args` is `--dry-run`, `--eval-only`, `--max-dollars <= 0.50`,
-    or `--allow-unverified-smoke` / `--smoke` (unless an explicit `--max-dollars > 0.50` is also passed).
+    """Return True if `script_args` is `--dry-run`, `--eval-only`, `0 < --max-dollars <= 0.50`,
+    or `--allow-unverified-smoke` / `--smoke` (unless an explicit `--max-dollars` outside `(0, 0.50]` is also passed).
+
+    Strictly requires `0.0 < cap` because trainers like `modal_ppo.py` treat `0` as falsy (`max_dollars or 1.50`).
     """
     last_dollar_cap: float | None = None
     has_smoke = False
@@ -386,7 +410,7 @@ def has_cheap_or_dry_bypass(script_args: list[str]) -> bool:
         i += 1
 
     if last_dollar_cap is not None:
-        return 0.0 <= last_dollar_cap <= MAX_CHEAP_SMOKE_DOLLARS
+        return 0.0 < last_dollar_cap <= MAX_CHEAP_SMOKE_DOLLARS
     return has_smoke
 
 
@@ -450,6 +474,25 @@ def _find_repo_root(path_str: str) -> Path | None:
     return None
 
 
+def _resolve_effective_repo_cwd(cwd: str, *, func_ref: str = "", workspace_cwd: str = "") -> str:
+    """Resolve the best repo directory even when invoked from a non-repo brain scratch dir."""
+    if cwd and _find_repo_root(cwd) is not None:
+        return cwd
+    if func_ref:
+        raw_target = func_ref.split("::", 1)[0]
+        if raw_target.startswith(("/", "~/")):
+            ref_root = _find_repo_root(raw_target)
+            if ref_root is not None:
+                return str(ref_root)
+    if workspace_cwd:
+        ws_root = _find_repo_root(workspace_cwd)
+        if ws_root is not None:
+            return str(ws_root)
+        if not cwd:
+            return workspace_cwd
+    return cwd
+
+
 def _candidate_receipt_dirs(cwd: str) -> tuple[str, list[Path]]:
     proj = resolve_project_slug(cwd)
     cache_root = Path(os.environ.get("ML_DIAG_CACHE_DIR", str(Path.home() / ".cache"))).expanduser()
@@ -474,13 +517,36 @@ def _candidate_receipt_dirs(cwd: str) -> tuple[str, list[Path]]:
     return proj, dirs
 
 
+def _selector_matches(selector: str, *, filename: str = "", parsed: dict[str, Any] | None = None) -> bool:
+    """True when receipt `filename` or JSON `config_hash`/`run_id` matches `selector`."""
+    sel_clean = re.sub(r"[^A-Za-z0-9._-]", "", selector).lower()
+    if not sel_clean:
+        return True
+    if isinstance(parsed, dict):
+        for key in ("config_hash", "run_id"):
+            val = parsed.get(key)
+            if isinstance(val, str):
+                v_clean = re.sub(r"[^A-Za-z0-9._-]", "", val).lower()
+                if v_clean and v_clean == sel_clean:
+                    return True
+        # When JSON explicitly specifies config_hash (or run_id) and neither equals selector, do not accept mismatch.
+        if isinstance(parsed.get("config_hash"), str) and parsed["config_hash"].strip():
+            return False
+    if filename:
+        stem = filename.lower().removeprefix(RECEIPT_PREFIX).removesuffix(RECEIPT_SUFFIX)
+        # Match `<sha>-<cfg>` suffix cleanly.
+        if "-" in stem and stem.split("-", 1)[1] == sel_clean:
+            return True
+    return False
+
+
 def candidate_receipt_files(
     cwd: str,
     *,
     preferred_config: str = "",
     explicit_path: str = "",
 ) -> tuple[str, list[Path]]:
-    """Return `(project_slug, existing_receipt_files)` ordered newest/best-match first."""
+    """Return `(project_slug, existing_receipt_files)` ordered best-match / newest first."""
     proj = resolve_project_slug(cwd)
     direct = explicit_path.strip() or os.environ.get("ML_DIAG_RECEIPT_PATH", "").strip()
     if direct:
@@ -514,7 +580,7 @@ def candidate_receipt_files(
                         mtime = entry.stat().st_mtime
                     except OSError:
                         continue
-                    bonus = 1 if (cfg_clean and cfg_clean in name.lower()) else 0
+                    bonus = 1 if (cfg_clean and _selector_matches(cfg_clean, filename=name)) else 0
                     found.append((bonus, mtime, p))
         except OSError:
             continue
@@ -526,27 +592,33 @@ def candidate_receipt_files(
 # ── Part 1: `ml-diag-receipt/2` cryptographic validation ──────────────────────
 
 
-def _scan_non_finite(obj: Any, path: str, errors: list[str]) -> None:
+def _scan_non_finite(obj: Any, path: str, errors: list[str], *, _depth: int = 0) -> None:
+    if _depth > 64:
+        errors.append(f"JSON exceeds max nesting depth at '{path}'")
+        return
     if isinstance(obj, float):
         if not math.isfinite(obj):
             errors.append(f"non-finite numeric value ({obj}) at '{path}'")
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            _scan_non_finite(v, f"{path}.{k}" if path else str(k), errors)
+            _scan_non_finite(v, f"{path}.{k}" if path else str(k), errors, _depth=_depth + 1)
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            _scan_non_finite(item, f"{path}[{idx}]", errors)
+            _scan_non_finite(item, f"{path}[{idx}]", errors, _depth=_depth + 1)
 
 
-def _scan_null_metrics(obj: Any, path: str, errors: list[str]) -> None:
+def _scan_null_metrics(obj: Any, path: str, errors: list[str], *, _depth: int = 0) -> None:
+    if _depth > 64:
+        errors.append(f"metrics exceeds max nesting depth at '{path}'")
+        return
     if obj is None:
         errors.append(f"null machine metric at '{path}'")
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            _scan_null_metrics(v, f"{path}.{k}", errors)
+            _scan_null_metrics(v, f"{path}.{k}", errors, _depth=_depth + 1)
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            _scan_null_metrics(item, f"{path}[{idx}]", errors)
+            _scan_null_metrics(item, f"{path}[{idx}]", errors, _depth=_depth + 1)
 
 
 def _resolve_existing_file(raw_path: str, *, base_dir: Path | None, receipt_path: Path | None) -> Path | None:
@@ -578,13 +650,16 @@ def _validate_evidence_entry(
     key: str,
     entry: Any,
     *,
+    require_json_dict: bool,
     base_dir: Path | None,
     receipt_path: Path | None,
+    budget_state: list[int],
     errors: list[str],
-) -> None:
+) -> str | None:
+    """Validate one evidence entry; return its canonical realpath if valid, else None."""
     if not isinstance(entry, dict):
         errors.append(f"evidence.{key} must be a JSON object with {{'path', 'sha256'}}")
-        return
+        return None
 
     raw_path = entry.get("path")
     claimed = entry.get("sha256")
@@ -596,38 +671,60 @@ def _validate_evidence_entry(
     if not sha_ok:
         errors.append(f"evidence.{key}.sha256 must be a 64-char hex SHA-256 digest")
     if not (path_ok and sha_ok):
-        return
+        return None
 
     assert isinstance(raw_path, str) and isinstance(claimed, str)
     resolved = _resolve_existing_file(raw_path.strip(), base_dir=base_dir, receipt_path=receipt_path)
     if resolved is None:
         errors.append(f"evidence.{key}.path does not exist on disk ({raw_path.strip()})")
-        return
+        return None
 
     try:
         size = resolved.stat().st_size
     except OSError as exc:
         errors.append(f"evidence.{key}.path unreadable ({raw_path.strip()}: {exc})")
-        return
+        return None
 
     if size <= 0:
         errors.append(f"evidence.{key}.path is empty ({raw_path.strip()})")
-        return
+        return None
     if size > MAX_EVIDENCE_BYTES:
         errors.append(f"evidence.{key}.path exceeds {MAX_EVIDENCE_BYTES // (1024 * 1024)} MiB size limit")
-        return
+        return None
+    if budget_state[0] + size > MAX_TOTAL_EVIDENCE_BYTES:
+        errors.append(
+            f"evidence total size exceeds {MAX_TOTAL_EVIDENCE_BYTES // (1024 * 1024)} MiB verification budget"
+        )
+        return None
+    budget_state[0] += size
 
     try:
-        actual = sha256_file(resolved)
+        raw_bytes = resolved.read_bytes()
     except OSError as exc:
         errors.append(f"evidence.{key}.path read failed ({raw_path.strip()}: {exc})")
-        return
+        return None
 
+    actual = hashlib.sha256(raw_bytes).hexdigest()
     if actual.lower() != claimed.strip().lower():
         errors.append(
             f"evidence.{key}.sha256 mismatch for {raw_path.strip()} "
             f"(claimed {claimed.strip()[:12]}..., actual {actual[:12]}...)"
         )
+        return None
+
+    if require_json_dict:
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            errors.append(
+                f"evidence.{key}.path must be a structured JSON report object, not arbitrary text ({raw_path.strip()})"
+            )
+            return None
+        if not isinstance(parsed, dict) or not parsed:
+            errors.append(f"evidence.{key}.path must parse to a non-empty JSON object ({raw_path.strip()})")
+            return None
+
+    return os.path.realpath(str(resolved))
 
 
 def _validate_prereg_value(field: str, val: Any, *, min_str_len: int, errors: list[str]) -> None:
@@ -698,6 +795,8 @@ def validate_receipt(
     now: float | None = None,
     base_dir: Path | None = None,
     receipt_path: Path | None = None,
+    expected_git_sha: str | None = None,
+    expected_config: str | None = None,
 ) -> list[str]:
     """Validate a parsed `ml-diag-receipt/2` dict; return list of failure reasons (empty = valid)."""
     now_ts = time.time() if now is None else now
@@ -716,14 +815,27 @@ def validate_receipt(
     elif sv != SCHEMA_VERSION:
         errors.append(f"schema_version must be '{SCHEMA_VERSION}' (got {sv!r})")
 
-    # 2. git_sha + config_hash (collision-free keying per Fable #105)
+    # 2. git_sha (+ HEAD match when repo HEAD is resolvable) + config_hash (+ selector match)
     git_sha = data.get("git_sha")
     if not isinstance(git_sha, str) or not _GIT_SHA_RE.match(git_sha.strip()):
         errors.append("git_sha must be a 7-40 char hex string")
+    elif expected_git_sha:
+        sha_low = git_sha.strip().lower()
+        head_low = expected_git_sha.strip().lower()
+        if not head_low.startswith(sha_low):
+            errors.append(f"git_sha ({git_sha.strip()}) does not match repo HEAD ({head_low[:12]})")
 
     config_hash = data.get("config_hash")
     if not isinstance(config_hash, str) or not _CONFIG_HASH_RE.match(config_hash.strip()):
         errors.append("config_hash must be a 4-64 char hex/slug identifier")
+    elif expected_config and not _selector_matches(
+        expected_config,
+        filename=receipt_path.name if receipt_path is not None else "",
+        parsed=data,
+    ):
+        errors.append(
+            f"config_hash ({config_hash.strip()}) does not match launch selector '{expected_config}'"
+        )
 
     # 3. created_utc (<48h fresh, UTC/tz-aware, not future-dated)
     created_raw = data.get("created_utc")
@@ -738,7 +850,7 @@ def validate_receipt(
             if dt.tzinfo is None:
                 errors.append("created_utc must include UTC timezone ('Z' or '+00:00')")
             else:
-                age_s = now_ts - dt.astimezone(UTC).timestamp()
+                age_s = now_ts - dt.astimezone(timezone.utc).timestamp()  # noqa: UP017 — Python 3.9 compat
                 if age_s > MAX_RECEIPT_AGE_S:
                     errors.append(f"stale receipt: created_utc is {age_s / 3600:.1f}h old (limit 48h)")
                 elif age_s < -MAX_FUTURE_SKEW_S:
@@ -746,36 +858,55 @@ def validate_receipt(
         except ValueError:
             errors.append(f"created_utc is not valid ISO-8601 ({created_raw!r})")
 
-    # 4. Cryptographically verified artifact evidence (file exists + non-empty + sha256 matches)
+    # 4. Cryptographically verified distinct structured artifact evidence
     evidence = data.get("evidence")
     if not isinstance(evidence, dict):
         errors.append("evidence must be a JSON object containing 'diagnose_report' and 'eval_report'")
     else:
-        checked_keys: set[str] = set()
-        for req_key in REQUIRED_EVIDENCE_KEYS:
-            checked_keys.add(req_key)
-            if req_key not in evidence:
-                errors.append(f"evidence.{req_key} is required ({{'path', 'sha256'}})")
-            else:
-                _validate_evidence_entry(
-                    req_key,
-                    evidence[req_key],
-                    base_dir=base_dir,
-                    receipt_path=receipt_path,
-                    errors=errors,
-                )
-        # Also verify any additional file-digest entries placed under evidence (e.g. tactical_mri_report).
-        for extra_key, extra_val in evidence.items():
-            if extra_key in checked_keys or extra_key == "prereg":
-                continue
-            if isinstance(extra_val, dict) and ("path" in extra_val or "sha256" in extra_val):
-                _validate_evidence_entry(
-                    extra_key,
-                    extra_val,
-                    base_dir=base_dir,
-                    receipt_path=receipt_path,
-                    errors=errors,
-                )
+        if len(evidence) > MAX_EVIDENCE_ENTRIES:
+            errors.append(f"evidence has {len(evidence)} entries (limit {MAX_EVIDENCE_ENTRIES})")
+        else:
+            budget_state = [0]
+            realpaths: dict[str, str] = {}
+            checked_keys: set[str] = set()
+            for req_key in REQUIRED_EVIDENCE_KEYS:
+                checked_keys.add(req_key)
+                if req_key not in evidence:
+                    errors.append(f"evidence.{req_key} is required ({{'path', 'sha256'}})")
+                else:
+                    rp = _validate_evidence_entry(
+                        req_key,
+                        evidence[req_key],
+                        require_json_dict=True,
+                        base_dir=base_dir,
+                        receipt_path=receipt_path,
+                        budget_state=budget_state,
+                        errors=errors,
+                    )
+                    if rp is not None:
+                        realpaths[req_key] = rp
+
+            if (
+                "diagnose_report" in realpaths
+                and "eval_report" in realpaths
+                and realpaths["diagnose_report"] == realpaths["eval_report"]
+            ):
+                errors.append("evidence.diagnose_report and evidence.eval_report must be distinct files")
+
+            # Also verify any additional file-digest entries placed under evidence (e.g. tactical_mri_report).
+            for extra_key, extra_val in evidence.items():
+                if extra_key in checked_keys or extra_key == "prereg":
+                    continue
+                if isinstance(extra_val, dict) and ("path" in extra_val or "sha256" in extra_val):
+                    _validate_evidence_entry(
+                        extra_key,
+                        extra_val,
+                        require_json_dict=False,
+                        base_dir=base_dir,
+                        receipt_path=receipt_path,
+                        budget_state=budget_state,
+                        errors=errors,
+                    )
 
     # 5. Preregistration (hypothesis, min_delta, kill_threshold)
     prereg = data.get("prereg")
@@ -816,24 +947,28 @@ def validate_receipt(
 # ── Part 2: Canonical-Tool Neglect & Scratch-Bypass Detector ──────────────────
 
 
-def find_canonical_tools_manifest(cwd: str, *, file_path: str = "") -> tuple[Path, Path] | None:
+def find_canonical_tools_manifest(
+    cwd: str, *, file_path: str = "", workspace_cwd: str = ""
+) -> tuple[Path, Path] | None:
     """Return `(manifest_path, base_root)` if the repo declares canonical tools, else None."""
     roots: list[Path] = []
-    for raw in (file_path, cwd):
+    for raw in (file_path, cwd, workspace_cwd):
         if not raw:
             continue
         rr = _find_repo_root(raw)
         if rr is not None and rr not in roots:
             roots.append(rr)
-    if cwd:
+    for raw in (cwd, workspace_cwd):
+        if not raw:
+            continue
         try:
-            cp = Path(cwd).expanduser().resolve()
+            cp = Path(raw).expanduser().resolve()
             if cp.is_file():
                 cp = cp.parent
             if cp not in roots:
                 roots.append(cp)
         except OSError:
-            pass
+            continue
 
     for root in roots:
         for rel in CANONICAL_MANIFEST_RELPATHS:
@@ -849,9 +984,11 @@ def find_canonical_tools_manifest(cwd: str, *, file_path: str = "") -> tuple[Pat
 def _load_canonical_manifest(manifest_path: Path) -> dict[str, Any] | None:
     """Parse canonical-tools manifest JSON; fail-open (return None) on any IO/JSON/shape error."""
     try:
+        if manifest_path.stat().st_size > MAX_RECEIPT_BYTES:
+            return None
         raw = manifest_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -873,6 +1010,58 @@ def _parse_max_age_hours(raw: Any) -> float:
         return DEFAULT_TOOL_MAX_AGE_HOURS
     val = float(raw)
     return val if (math.isfinite(val) and val > 0.0) else DEFAULT_TOOL_MAX_AGE_HOURS
+
+
+def _has_nested_quantifier(pattern: str) -> bool:
+    """Static ReDoS guard: True if `pattern` repeats a group that itself contains a quantifier."""
+    stack: list[bool] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    last_group_had_quant = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            last_group_had_quant = False
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            last_group_had_quant = False
+            i += 1
+            continue
+        if ch == "(":
+            stack.append(False)
+            last_group_had_quant = False
+            i += 1
+            continue
+        if ch == ")":
+            last_group_had_quant = stack.pop() if stack else False
+            if last_group_had_quant and stack:
+                stack[-1] = True
+            i += 1
+            continue
+        is_quant = ch in ("*", "+") or (ch == "{" and re.match(r"\{\d+(?:,\d*)?\}", pattern[i:]) is not None)
+        if is_quant:
+            if last_group_had_quant:
+                return True
+            if stack:
+                stack[-1] = True
+            last_group_had_quant = False
+            if ch == "{":
+                m = re.match(r"\{\d+(?:,\d*)?\}", pattern[i:])
+                i += len(m.group(0)) if m else 1
+            else:
+                i += 1
+            continue
+        last_group_had_quant = False
+        i += 1
+    return False
 
 
 def _check_proof_globs_freshness(
@@ -993,9 +1182,9 @@ def _parse_manifest_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _check_required_before_paid(cwd: str, *, now_ts: float) -> list[str]:
+def _check_required_before_paid(cwd: str, *, now_ts: float, workspace_cwd: str = "") -> list[str]:
     """Check `required_before_paid: true` canonical tools in repo manifest; fail-open if absent/corrupt."""
-    found = find_canonical_tools_manifest(cwd)
+    found = find_canonical_tools_manifest(cwd, workspace_cwd=workspace_cwd)
     if found is None:
         return []
     manifest_path, base_root = found
@@ -1033,33 +1222,11 @@ def is_scratch_py_path(file_path: str) -> bool:
 
 def _extract_python_c_code(tokens: list[str]) -> str | None:
     """If shell segment runs `python ... -c <code>`, return `<code>`, else None."""
-    i = 0
+    i = _unwrap_prefixes(tokens)
     n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if _ENV_ASSIGN_RE.match(tok) or os.path.basename(tok) in _SIMPLE_WRAPPERS:
-            i += 1
-            continue
-        if os.path.basename(tok) == "env":
-            i += 1
-            while i < n and (tokens[i].startswith("-") or _ENV_ASSIGN_RE.match(tokens[i])):
-                i += 2 if (tokens[i] in ("-u", "-C", "-S") and i + 1 < n) else 1
-            continue
-        break
     if i >= n:
         return None
     base = os.path.basename(tokens[i])
-    if base == "uv" and i + 1 < n and tokens[i + 1] == "run":
-        i += 2
-        while i < n and tokens[i].startswith("-"):
-            flag = tokens[i]
-            if flag == "--":
-                i += 1
-                break
-            i += 2 if (flag in _UV_VALUE_FLAGS and "=" not in flag and i + 1 < n) else 1
-        if i >= n:
-            return None
-        base = os.path.basename(tokens[i])
     if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", base):
         return None
     j = i + 1
@@ -1097,20 +1264,28 @@ def _extract_shell_scratch_snippet(cmd: str, cwd: str) -> tuple[str, str] | None
 
 def _extract_edit_snippet(tool_name: str, tool_args: dict[str, Any]) -> str:
     if tool_name in ("write_file", "Write"):
-        return str(tool_args.get("Content") or tool_args.get("content") or "")
+        return unquote_json_str(tool_args.get("Content") or tool_args.get("content") or "")
     parts: list[str] = []
     for key in ("Replacement", "new_string"):
         val = tool_args.get(key)
         if isinstance(val, str) and val:
-            parts.append(val)
+            parts.append(unquote_json_str(val))
     for list_key, item_key in (("Edits", "Replacement"), ("edits", "new_string")):
         items = tool_args.get(list_key)
+        if isinstance(items, str) and items.strip():
+            raw_str = unquote_json_str(items)
+            try:
+                decoded = json.loads(raw_str)
+            except ValueError:
+                parts.append(raw_str)
+                continue
+            items = decoded if isinstance(decoded, list) else None
         if isinstance(items, list):
             for entry in items:
                 if isinstance(entry, dict):
                     txt = entry.get(item_key)
                     if isinstance(txt, str) and txt:
-                        parts.append(txt)
+                        parts.append(unquote_json_str(txt))
     return "\n".join(parts)
 
 
@@ -1119,6 +1294,7 @@ def check_canonical_tool_neglect(
     tool_args: dict[str, Any],
     *,
     cwd: str = "",
+    workspace_cwd: str = "",
     now: float | None = None,
 ) -> str | None:
     """Return a loud `TOOL-NEGLECT ALARM` advisory when writing/running a scratch bypass of a stale canonical tool.
@@ -1130,7 +1306,7 @@ def check_canonical_tool_neglect(
     snippet = ""
 
     if tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit"):
-        file_path = str(tool_args.get("Path") or tool_args.get("file_path") or "")
+        file_path = unquote_json_str(tool_args.get("Path") or tool_args.get("file_path") or "")
         if not is_scratch_py_path(file_path):
             return None
         snippet = _extract_edit_snippet(tool_name, tool_args)
@@ -1145,8 +1321,9 @@ def check_canonical_tool_neglect(
 
     if not snippet.strip():
         return None
+    snippet = snippet[:MAX_SNIPPET_CHARS]
 
-    found = find_canonical_tools_manifest(eff_cwd, file_path=file_path)
+    found = find_canonical_tools_manifest(eff_cwd, file_path=file_path, workspace_cwd=workspace_cwd)
     if found is None:
         return None
     manifest_path, base_root = found
@@ -1165,7 +1342,7 @@ def check_canonical_tool_neglect(
 
     matched_tool_names: list[str] = []
     matched_any = False
-    for pat_item in raw_patterns:
+    for pat_item in raw_patterns[:MAX_MANIFEST_PATTERNS]:
         pat_str = ""
         target_names: list[str] = []
         if isinstance(pat_item, str):
@@ -1177,7 +1354,7 @@ def check_canonical_tool_neglect(
                 target_names = [str(x).strip() for x in raw_targets if isinstance(x, str) and x.strip()]
             elif isinstance(pat_item.get("tool"), str) and pat_item["tool"].strip():
                 target_names = [pat_item["tool"].strip()]
-        if not pat_str:
+        if not pat_str or len(pat_str) > MAX_PATTERN_LEN or _has_nested_quantifier(pat_str):
             continue
         try:
             rx = re.compile(pat_str)
@@ -1244,26 +1421,70 @@ def _format_deny(
         f"BLOCKED: Pre-spend ML diagnostic gate for `modal run {func_ref}` — {detail}.\n"
         f"Run $0 diagnostics + canonical tools first ({diag_hint}) and write a fresh (<48h) "
         f"`{SCHEMA_VERSION}` JSON receipt keyed by `(git_sha, config_hash)` to `{example_path}` "
-        "(or `<repo>/.claude/cache/diag-receipt-<sha>-<cfg>.json`) with:\n"
-        '  {"schema_version": "ml-diag-receipt/2", "git_sha": "<7-40 hex>", "config_hash": "<cfg>", '
+        "(or `<repo>/.claude/cache/diag-receipt-<sha>-<cfg>.json`, or set `ML_DIAG_RECEIPT_PATH`) with:\n"
+        '  {"schema_version": "ml-diag-receipt/2", "git_sha": "<HEAD hex>", "config_hash": "<run-id/cfg>", '
         '"created_utc": "<ISO-8601Z>", '
-        '"evidence": {"diagnose_report": {"path": "...", "sha256": "<64-hex>"}, '
-        '"eval_report": {"path": "...", "sha256": "<64-hex>"}}, '
+        '"evidence": {"diagnose_report": {"path": "...json", "sha256": "<64-hex>"}, '
+        '"eval_report": {"path": "...json", "sha256": "<64-hex>"}}, '
         '"prereg": {"hypothesis": "...", "min_delta": "...", "kill_threshold": "..."}, '
         '"frontier_refs": ["arXiv:..."], "metrics": {...}}\n'
         "Unblocked without a receipt: `--dry-run`, `--eval-only`, `--allow-unverified-smoke`, "
-        "`--smoke`, `--max-dollars <= 0.50`, or non-training scripts (`eval`, `diagnose`, `referee`)."
+        "`--smoke`, `0 < --max-dollars <= 0.50`, or non-training scripts (`eval`, `diagnose`, `referee`)."
     )
 
 
-def check_ml_spend_gate(cmd: str, *, cwd: str = "", now: float | None = None) -> str | None:
+def _load_and_validate_candidate(
+    cand: Path,
+    *,
+    now_ts: float,
+    base_dir: Path | None,
+    expected_git_sha: str | None,
+    expected_config: str | None,
+) -> tuple[bool, list[str]]:
+    """Read, parse, and validate one receipt candidate. Returns `(matched_selector, errors)`."""
+    try:
+        size = cand.stat().st_size
+    except OSError as exc:
+        return True, [f"unreadable receipt file ({exc})"]
+    if size > MAX_RECEIPT_BYTES:
+        return True, [f"receipt exceeds {MAX_RECEIPT_BYTES // (1024 * 1024)} MiB size limit"]
+    try:
+        raw = cand.read_text(encoding="utf-8")
+        parsed_json = json.loads(raw)
+    except RecursionError:
+        return True, ["corrupt receipt: JSON exceeds nesting limit"]
+    except (OSError, ValueError) as exc:
+        return True, [f"corrupt/unparseable receipt JSON ({exc})"]
+    if not isinstance(parsed_json, dict):
+        return True, ["corrupt receipt: root must be a JSON object"]
+
+    if expected_config and not _selector_matches(expected_config, filename=cand.name, parsed=parsed_json):
+        return False, [
+            f"receipt config_hash ({parsed_json.get('config_hash')!r}) does not match selector '{expected_config}'"
+        ]
+
+    errors = validate_receipt(
+        parsed_json,
+        now=now_ts,
+        base_dir=base_dir,
+        receipt_path=cand,
+        expected_git_sha=expected_git_sha,
+        expected_config=expected_config,
+    )
+    return True, errors
+
+
+def check_ml_spend_gate(
+    cmd: str, *, cwd: str = "", workspace_cwd: str = "", now: float | None = None
+) -> str | None:
     """Return a BLOCKED reason string if `cmd` is an un-receipted paid Modal ML training run, else None.
 
     Enforces both:
       1. Repo manifest `required_before_paid: true` canonical tool freshness (if manifest exists).
-      2. Fresh (<48h) SHA-256-verified `ml-diag-receipt/2` receipt keyed by `(git_sha, config_hash)`.
+      2. Fresh (<48h) SHA-256-verified `ml-diag-receipt/2` receipt keyed by `(git_sha, config_hash)`
+         matching repo HEAD (when resolvable) and `--run-id`/`--config-hash` (when passed).
 
-    Fail-open on non-ML commands, corrupt/unparseable JSON, or IO errors.
+    Corrupt, non-dict, oversized, or deeply-nested receipt files are DENIED (never pass silently).
     """
     if not cmd or "modal" not in cmd.lower():
         return None
@@ -1283,38 +1504,62 @@ def check_ml_spend_gate(cmd: str, *, cwd: str = "", now: float | None = None) ->
         if has_cheap_or_dry_bypass(script_args):
             continue
 
-        # 1. Check `required_before_paid: true` canonical tools (if repo has a manifest).
-        tool_problems = _check_required_before_paid(eff_cwd, now_ts=now_ts)
+        repo_cwd = _resolve_effective_repo_cwd(eff_cwd, func_ref=func_ref, workspace_cwd=workspace_cwd)
 
-        # 2. Validate newest matching `ml-diag-receipt/2` receipt.
+        # 1. Check `required_before_paid: true` canonical tools (if repo has a manifest).
+        tool_problems = _check_required_before_paid(repo_cwd, now_ts=now_ts, workspace_cwd=workspace_cwd)
+
+        # 2. Validate matching `ml-diag-receipt/2` receipt(s).
         preferred_cfg = _extract_script_flag_value(script_args, _CONFIG_SELECTOR_FLAGS)
         explicit_receipt = _extract_script_flag_value(script_args, _RECEIPT_SELECTOR_FLAGS)
         project, existing = candidate_receipt_files(
-            eff_cwd,
+            repo_cwd,
             preferred_config=preferred_cfg,
             explicit_path=explicit_receipt,
         )
-        base_dir = _find_repo_root(eff_cwd) or (Path(eff_cwd).resolve() if eff_cwd else None)
+        base_dir = _find_repo_root(repo_cwd) or (Path(repo_cwd).resolve() if repo_cwd else None)
+        head_sha = resolve_git_head_sha(repo_cwd)
 
         receipt_path: Path | None = None
         receipt_problems: list[str] = []
         if not existing:
             receipt_problems = ["missing fresh ml-diag-receipt/2 receipt"]
         else:
-            receipt_path = existing[0]
-            try:
-                raw = receipt_path.read_text(encoding="utf-8")
-                parsed_json = json.loads(raw)
-            except (OSError, ValueError):
-                # Fail-open on corrupt/truncated JSON or transient read error (Constitution P10).
-                parsed_json = None
-            if isinstance(parsed_json, dict):
-                receipt_problems = validate_receipt(
-                    parsed_json,
-                    now=now_ts,
+            valid_found = False
+            first_matched_path: Path | None = None
+            first_matched_errors: list[str] = []
+            matched_any = False
+
+            for cand in existing[:MAX_RECEIPT_CANDIDATES]:
+                matched, errs = _load_and_validate_candidate(
+                    cand,
+                    now_ts=now_ts,
                     base_dir=base_dir,
-                    receipt_path=receipt_path,
+                    expected_git_sha=head_sha,
+                    expected_config=preferred_cfg or None,
                 )
+                if not matched:
+                    continue
+                matched_any = True
+                if not errs:
+                    valid_found = True
+                    break
+                if first_matched_path is None:
+                    first_matched_path = cand
+                    first_matched_errors = errs
+
+            if not valid_found:
+                if preferred_cfg and not matched_any:
+                    receipt_path = None
+                    receipt_problems = [
+                        (
+                            f"no ml-diag-receipt/2 receipt matches selector '{preferred_cfg}' "
+                            f"(found {len(existing)} unrelated receipt(s))"
+                        )
+                    ]
+                else:
+                    receipt_path = first_matched_path
+                    receipt_problems = first_matched_errors or ["invalid ml-diag-receipt/2 receipt"]
 
         if tool_problems or receipt_problems:
             return _format_deny(project, func_ref, receipt_path, receipt_problems, tool_problems)

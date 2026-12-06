@@ -37,13 +37,18 @@ _USAGE_ERR_RE = re.compile(
 )
 
 # Wrappers that precede the real executable in command position.
-_SIMPLE_WRAPPERS = frozenset({"!", "command", "exec", "export", "nohup", "caffeinate", "hcloud-env"})
-_ARG_WRAPPERS: dict[str, int] = {"timeout": 1, "nice": 0}
+_SIMPLE_WRAPPERS = frozenset({"!", "command", "exec", "export", "nohup", "hcloud-env"})
+_CAFFEINATE_VALUE_FLAGS = frozenset({"-t", "-w"})
+_TIMEOUT_VALUE_FLAGS = frozenset({"-s", "--signal", "-k", "--kill-after"})
 _UV_VALUE_FLAGS = frozenset(
     {"--project", "--directory", "--python", "-p", "--with", "--with-editable", "--env-file", "-C"}
 )
 _PY_VALUE_FLAGS = frozenset({"-W", "-X"})
 _GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash"})
+_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_.-]+))")
+_SEP_CHARS = frozenset(";&|()\n")
+_HEAD_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def unquote_json_str(val: Any) -> str:
@@ -100,34 +105,231 @@ def resolve_project_slug(cwd: str) -> str:
     return slug(cur.name)
 
 
-def _split_segments(cmd: str) -> list[list[str]]:
-    """Split a shell command into token lists per pipeline/chain segment."""
-    if not cmd or not cmd.strip():
+def resolve_git_head_sha(cwd: str) -> str | None:
+    """Resolve the 40-hex HEAD commit SHA for `cwd` (including linked worktrees) without spawning git."""
+    if not cwd:
+        return None
+    try:
+        cur = Path(cwd).expanduser().resolve()
+    except OSError:
+        return None
+    if not cur.exists():
+        return None
+    if cur.is_file():
+        cur = cur.parent
+
+    git_dir: Path | None = None
+    common_dir: Path | None = None
+    for cand in (cur, *cur.parents):
+        dot_git = cand / ".git"
+        if dot_git.is_dir():
+            git_dir = dot_git
+            common_dir = dot_git
+            break
+        if dot_git.is_file():
+            try:
+                first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                if first.lower().startswith("gitdir:"):
+                    raw_gd = first.split(":", 1)[1].strip()
+                    gd = Path(raw_gd)
+                    git_dir = (cand / gd).resolve() if not gd.is_absolute() else gd.resolve()
+                    cd_file = git_dir / "commondir"
+                    if cd_file.is_file():
+                        raw_cd = cd_file.read_text(encoding="utf-8", errors="replace").strip()
+                        if raw_cd:
+                            cd = Path(raw_cd)
+                            common_dir = (git_dir / cd).resolve() if not cd.is_absolute() else cd.resolve()
+                    if common_dir is None:
+                        common_dir = git_dir
+            except (OSError, IndexError):
+                return None
+            break
+
+    if git_dir is None:
+        return None
+    head_file = git_dir / "HEAD"
+    try:
+        head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if _HEAD_SHA_RE.match(head_raw):
+        return head_raw.lower()
+    if not head_raw.startswith("ref:"):
+        return None
+    ref_name = head_raw.split(":", 1)[1].strip()
+    if not ref_name or ".." in Path(ref_name).parts:
+        return None
+
+    search_dirs = [git_dir]
+    if common_dir is not None and common_dir not in search_dirs:
+        search_dirs.append(common_dir)
+    for d in search_dirs:
+        ref_file = d / ref_name
+        try:
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                if _HEAD_SHA_RE.match(sha):
+                    return sha.lower()
+        except OSError:
+            continue
+
+    packed = (common_dir or git_dir) / "packed-refs"
+    try:
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == ref_name and _HEAD_SHA_RE.match(parts[0]):
+                    return parts[0].lower()
+    except OSError:
+        pass
+    return None
+
+
+def _preprocess_shell_cmd(cmd: str) -> str:
+    """Strip heredoc bodies, join unquoted backslash-newline continuations, and strip shell comments."""
+    lines = cmd.splitlines()
+    out_parts: list[str] = []
+    pending_heredocs: list[tuple[str, bool]] = []
+    in_sq = False
+    in_dq = False
+
+    for line in lines:
+        if pending_heredocs:
+            delim, strip_tabs = pending_heredocs[0]
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                pending_heredocs.pop(0)
+            continue
+
+        buf: list[str] = []
+        i = 0
+        n = len(line)
+        continued = False
+        while i < n:
+            ch = line[i]
+            if in_sq:
+                buf.append(ch)
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 == n:
+                    # POSIX line continuation outside single quotes: drop backslash and newline.
+                    continued = True
+                    break
+                buf.append(ch)
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if in_dq:
+                buf.append(ch)
+                if ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+                break
+            if ch == "<" and i + 1 < n and line[i + 1] == "<" and not (i + 2 < n and line[i + 2] == "<"):
+                m = _HEREDOC_OP_RE.match(line, i)
+                if m:
+                    delim = m.group(2) or m.group(3) or m.group(4) or ""
+                    if delim:
+                        pending_heredocs.append((delim, m.group(1) == "-"))
+                    buf.append(m.group(0))
+                    i = m.end()
+                    continue
+            buf.append(ch)
+            i += 1
+
+        out_parts.append("".join(buf))
+        if not continued:
+            out_parts.append("\n")
+
+    return "".join(out_parts)
+
+
+def _extract_shell_c_inner(tokens: list[str]) -> str | None:
+    """If `tokens` executes `sh|bash|zsh ... -c <script>`, return `<script>`, else None."""
+    i = _unwrap_prefixes(tokens)
+    n = len(tokens)
+    if i >= n:
+        return None
+    if os.path.basename(tokens[i]) not in _SHELL_BINS:
+        return None
+    j = i + 1
+    while j < n and tokens[j].startswith("-") and tokens[j] != "--":
+        opt = tokens[j]
+        if opt == "-c" or (len(opt) > 2 and not opt.startswith("--") and "c" in opt[1:]):
+            return tokens[j + 1] if j + 1 < n else None
+        if opt in ("-o", "+o") and j + 1 < n:
+            j += 2
+        else:
+            j += 1
+    return None
+
+
+def _split_segments(cmd: str, *, _depth: int = 0) -> list[list[str]]:
+    """Split a shell command into token lists per pipeline/chain/newline/subshell segment."""
+    if not cmd or not cmd.strip() or _depth > 3:
+        return []
+    cleaned = _preprocess_shell_cmd(cmd)
+    if not cleaned.strip():
         return []
     try:
-        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace_split = True
+        lexer.whitespace = " \t\r"
+        lexer.commenters = ""
         raw_tokens = list(lexer)
     except ValueError:
-        # Unbalanced quotes: fall back to coarse split so we still fail open cleanly.
-        return [part.split() for part in _SEG_SPLIT_RE.split(cmd) if part.strip()]
+        # Unbalanced quotes after heredoc stripping: fall back to coarse operator split.
+        return [part.split() for part in _SEG_SPLIT_RE.split(cleaned) if part.strip()]
 
     segs: list[list[str]] = []
     cur: list[str] = []
-    for tok in raw_tokens:
-        if tok in ("&&", "||", ";", "|", "&", "\n"):
-            if cur:
-                segs.append(cur)
+
+    def _flush() -> None:
+        nonlocal cur
+        while cur and cur[0] == "{":
+            cur.pop(0)
+        while cur and cur[-1] == "}":
+            cur.pop()
+        if not cur:
+            return
+        inner = _extract_shell_c_inner(cur) if _depth < 3 else None
+        if inner is not None:
+            inner_segs = _split_segments(inner, _depth=_depth + 1)
+            if inner_segs:
+                segs.extend(inner_segs)
                 cur = []
+                return
+        segs.append(cur)
+        cur = []
+
+    for tok in raw_tokens:
+        if tok and all(ch in _SEP_CHARS for ch in tok):
+            _flush()
             continue
         cur.append(tok)
-    if cur:
-        segs.append(cur)
+    _flush()
     return segs
 
 
-def _parse_segment_cli(tokens: list[str]) -> tuple[str, list[str]] | None:
-    """Return `(tracked_cli, remaining_args)` if segment executes a tracked CLI, else None."""
+def _unwrap_prefixes(tokens: list[str]) -> int:
+    """Advance past env assignments and wrapper commands (`env`, `bgrun`, `caffeinate`, `timeout`, `nice`, `time`, `uv run`)."""
     i = 0
     n = len(tokens)
     while i < n:
@@ -152,38 +354,74 @@ def _parse_segment_cli(tokens: list[str]) -> tuple[str, list[str]] | None:
             if i < n and tokens[i] == "-p":
                 i += 1
             continue
-        if base in _ARG_WRAPPERS:
+        if base == "caffeinate":
             i += 1
             while i < n and tokens[i].startswith("-"):
-                i += 1
-            i += _ARG_WRAPPERS[base]
+                if tokens[i] in _CAFFEINATE_VALUE_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                flag = tokens[i]
+                if "=" in flag:
+                    i += 1
+                elif flag in _TIMEOUT_VALUE_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i < n:
+                i += 1  # skip positional duration
+            continue
+        if base == "nice":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] == "-n" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "bgrun":
+            j = i + 1
+            found_sep = False
+            while j < n:
+                if tokens[j] == "--":
+                    i = j + 1
+                    found_sep = True
+                    break
+                j += 1
+            if found_sep:
+                continue
+            return n  # e.g. `bgrun --wait name` executes no wrapped command
+        if base == "uv" and i + 1 < n and tokens[i + 1] == "run":
+            i += 2
+            while i < n and tokens[i].startswith("-"):
+                flag = tokens[i]
+                if flag == "--":
+                    i += 1
+                    break
+                if "=" in flag:
+                    i += 1
+                elif flag in _UV_VALUE_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
             continue
         break
+    return i
 
+
+def _parse_segment_cli(tokens: list[str]) -> tuple[str, list[str]] | None:
+    """Return `(tracked_cli, remaining_args)` if segment executes a tracked CLI, else None."""
+    i = _unwrap_prefixes(tokens)
+    n = len(tokens)
     if i >= n:
         return None
 
     tok = tokens[i]
     base = os.path.basename(tok)
-
-    # Unwrap `uv run [flags] <cmd> ...`
-    if base == "uv" and i + 1 < n and tokens[i + 1] == "run":
-        i += 2
-        while i < n and tokens[i].startswith("-"):
-            flag = tokens[i]
-            if flag == "--":
-                i += 1
-                break
-            if "=" in flag:
-                i += 1
-            elif flag in _UV_VALUE_FLAGS and i + 1 < n:
-                i += 2
-            else:
-                i += 1
-        if i >= n:
-            return None
-        tok = tokens[i]
-        base = os.path.basename(tok)
 
     if base == "git":
         return "git", tokens[i + 1 :]

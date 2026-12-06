@@ -512,33 +512,52 @@ def _process_claude_event(
 
 
 def _pop_pending_advisory(sid8: str, now_ts: float) -> str | None:
-    """Pop a one-shot PreToolUse advisory queued by pretool-circuit-breaker.py (e.g. TOOL-NEGLECT ALARM)."""
+    """Pop one-shot TOOL-NEGLECT PreToolUse advisories queued by pretool-circuit-breaker.py (agy).
+
+    Hardened against spoofing & parallel overwrites: rejects symlinks, verifies UID ownership,
+    reads a bounded JSONL queue, and allows ONLY `TOOL-NEGLECT ALARM:` prefixed messages.
+    """
     safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid8)[:32]
     if not safe:
         return None
-    p = _state_dir() / f"pending-advisory-{safe}.json"
-    if not p.is_file():
-        return None
+    p = _state_dir() / f"pending-advisory-{safe}.jsonl"
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = None
+        if p.is_symlink() or not p.is_file():
+            return None
+        st = p.stat()
+        if st.st_uid != os.getuid() or st.st_size > 32_768:
+            p.unlink(missing_ok=True)
+            return None
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
     try:
         p.unlink(missing_ok=True)
     except OSError:
         pass
-    if not isinstance(raw, dict):
-        return None
-    msg = str(raw.get("message") or "").strip()
-    if not msg:
-        return None
-    try:
-        ts = float(raw.get("ts") or 0.0)
-    except (TypeError, ValueError):
-        return None
-    if abs(now_ts - ts) > 300.0:
-        return None
-    return msg
+
+    messages: list[str] = []
+    for line in lines[-4:]:
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        msg = str(raw.get("message") or "").strip()[:1200]
+        if not msg.startswith("TOOL-NEGLECT ALARM:"):
+            continue
+        try:
+            ts = float(raw.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if abs(now_ts - ts) > 300.0:
+            continue
+        if msg not in messages:
+            messages.append(msg)
+    return "\n".join(messages) if messages else None
 
 
 def handle_payload(
