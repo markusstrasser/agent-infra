@@ -333,7 +333,9 @@ def test_context_budget_300k_alarm_cooldown_compaction_reset_and_claude_dialect(
         "cache_read_tokens": 295_000,
     })
     out2 = mod.handle_payload({"conversationId": "ctx1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 480)
-    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K)" in out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K, post-compact #1)" in msg2
+    assert "do NOT chain another /compact" in msg2
 
     # Same-batch compaction suppresses stale >300K alarm if already compacted to <240K before hook ran
     tr_batch = tmp_path / "ctx_batch.jsonl"
@@ -361,3 +363,101 @@ def test_context_budget_300k_alarm_cooldown_compaction_reset_and_claude_dialect(
         now=now,
     )
     assert "CONTEXT BUDGET ALARM (310K tokens >= 300K)" in out_cl["hookSpecificOutput"]["additionalContext"]
+
+
+def test_sidechain_isolation_explicit_compaction_escalation_and_flock_contention(monkeypatch, tmp_path: Path):
+    import fcntl
+
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
+    mod = _load_mod()
+    tr = tmp_path / "cl_compact.jsonl"
+    now = 1_800_000_000.0
+
+    # Main turn crosses 300K -> initial alarm (compact_count=0)
+    _append(tr, {
+        "type": "assistant",
+        "isSidechain": False,
+        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 305_000}},
+    })
+    out1 = mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now,
+    )
+    msg1 = out1["hookSpecificOutput"]["additionalContext"]
+    assert "CONTEXT BUDGET ALARM (310K tokens >= 300K):" in msg1
+    assert "post-compact" not in msg1
+
+    # D2: inline isSidechain low-context turn MUST NOT reset ctx_last_alarm or increment compact_count!
+    _append(tr, {
+        "type": "assistant",
+        "isSidechain": True,
+        "message": {"content": [], "usage": {"input_tokens": 2_000, "cache_read_input_tokens": 18_000}},
+    })
+    _append(tr, {
+        "type": "assistant",
+        "isSidechain": False,
+        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 315_000}},
+    })
+    # Within 20m cooldown -> MUST stay silent (proving sidechain did NOT reset cooldown)
+    assert mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now + 60,
+    ) == {}
+    assert mod._load_state("cmp1")["compact_count"] == 0
+
+    # Explicit compact_boundary + paired isCompactSummary -> counts as 1 compaction (not 2) and resets alarm
+    _append(tr, {"type": "system", "subtype": "compact_boundary", "isSidechain": False})
+    _append(tr, {"type": "user", "isCompactSummary": True, "isSidechain": False, "message": {"content": "summary"}})
+    _append(tr, {
+        "type": "assistant",
+        "isSidechain": False,
+        "message": {"content": [], "usage": {"input_tokens": 5_000, "cache_read_input_tokens": 310_000}},
+    })
+    out2 = mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "cmp1", "transcript_path": str(tr), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now + 120,
+    )
+    msg2 = out2["hookSpecificOutput"]["additionalContext"]
+    assert "post-compact #1" in msg2
+    assert "do NOT chain another /compact" in msg2
+    assert mod._load_state("cmp1")["compact_count"] == 1
+
+    # D3: fresh post-compact session starting with isCompactSummary (no boundary) seeds compact_count=1
+    tr_resumed = tmp_path / "resumed.jsonl"
+    _append(tr_resumed, {"type": "user", "isCompactSummary": True, "message": {"content": "continued summary"}})
+    _append(tr_resumed, {
+        "type": "assistant",
+        "message": {"content": [], "usage": {"input_tokens": 10_000, "cache_read_input_tokens": 300_000}},
+    })
+    out_r = mod.handle_payload(
+        {"hook_event_name": "PostToolUse", "session_id": "res1", "transcript_path": str(tr_resumed), "cwd": str(tmp_path)},
+        dialect="claude",
+        now=now,
+    )
+    assert "post-compact #1" in out_r["hookSpecificOutput"]["additionalContext"]
+
+    # D5: when another parallel process holds the session flock, handle_payload returns {} cleanly (no dup alarm)
+    lock_path = tmp_path / "state" / "lock1.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    tr_lock = tmp_path / "lock.jsonl"
+    _append(tr_lock, {"type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 310_000})
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert mod.handle_payload(
+                {"conversationId": "lock1", "transcriptPath": str(tr_lock), "cwd": str(tmp_path)},
+                dialect="agy",
+                now=now,
+            ) == {}
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    # Once unlocked, the next call processes the delta normally
+    out_l = mod.handle_payload(
+        {"conversationId": "lock1", "transcriptPath": str(tr_lock), "cwd": str(tmp_path)},
+        dialect="agy",
+        now=now,
+    )
+    assert "CONTEXT BUDGET ALARM" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]

@@ -34,9 +34,16 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 _HOOK_DIR = Path(__file__).resolve().parent
 if str(_HOOK_DIR) not in sys.path:
@@ -169,6 +176,9 @@ def _default_state() -> dict[str, Any]:
         "tool_burst": 0,
         "grind_last_alarm": 0.0,
         "ctx_last_alarm": 0.0,
+        "last_ctx": 0,
+        "compact_count": 0,
+        "awaiting_compact_summary": False,
     }
 
 
@@ -184,6 +194,39 @@ def _load_state(sid8: str) -> dict[str, Any]:
     except (OSError, ValueError):
         pass
     return base
+
+
+@contextmanager
+def _try_session_lock(sid8: str) -> Iterator[bool]:
+    """Acquire a non-blocking per-session flock so parallel hooks never emit duplicate alarms or race writes."""
+    if fcntl is None or not sid8:
+        yield True
+        return
+    d = _state_dir()
+    fh = None
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid8)[:32] or "default"
+        fh = (d / f"{safe}.lock").open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    except OSError:
+        yield True  # fail-open if lockfile cannot be created
+    finally:
+        if fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 def _save_state(sid8: str, state: dict[str, Any]) -> None:
@@ -202,7 +245,7 @@ def _save_state(sid8: str, state: dict[str, Any]) -> None:
             items = sorted(state["claude_tool_starts"].items(), key=lambda kv: kv[1][0])[-64:]
             state["claude_tool_starts"] = dict(items)
         p = _state_file(sid8)
-        tmp = p.with_suffix(".tmp")
+        tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
     except OSError:
@@ -357,12 +400,21 @@ def _maybe_context_alarm(
     last_ctx = float(state.get("ctx_last_alarm") or 0.0)
     if now_ts - last_ctx >= CTX_COOLDOWN_S:
         state["ctx_last_alarm"] = now_ts
-        ctx_alarms.append(
-            f"CONTEXT BUDGET ALARM ({total_ctx // 1000}K tokens >= {CTX_ALARM_TOKENS // 1000}K): "
-            "high context multiplies cache-read burn and mid-session cache misses (#2306). "
-            "Finish the current step, then /compact or write a checkpoint and hand off to a "
-            "fresh session (especially before going idle >10 min)."
-        )
+        cc = _int_or_zero(state.get("compact_count"))
+        if cc >= 1:
+            ctx_alarms.append(
+                f"CONTEXT BUDGET ALARM ({total_ctx // 1000}K tokens >= {CTX_ALARM_TOKENS // 1000}K, "
+                f"post-compact #{cc}): do NOT chain another /compact (summary-of-summary chains "
+                "collapse recall). Finish the current step, write a structured checkpoint "
+                "(.claude/checkpoint-<sid8>.md), and hand off to a fresh session."
+            )
+        else:
+            ctx_alarms.append(
+                f"CONTEXT BUDGET ALARM ({total_ctx // 1000}K tokens >= {CTX_ALARM_TOKENS // 1000}K): "
+                "high context multiplies cache-read burn and mid-session cache misses (#2306). "
+                "Finish the current step, then /compact or write a checkpoint and hand off to a "
+                "fresh session (especially before going idle >10 min)."
+            )
 
 
 def _process_agy_event(
@@ -385,6 +437,10 @@ def _process_agy_event(
     if t == "PLANNER_RESPONSE":
         total_ctx = _int_or_zero(o.get("input_tokens")) + _int_or_zero(o.get("cache_read_tokens"))
         if total_ctx > 0:
+            prev_ctx = _int_or_zero(state.get("last_ctx"))
+            if prev_ctx >= 100_000 and total_ctx < int(prev_ctx * 0.65):
+                state["compact_count"] = _int_or_zero(state.get("compact_count")) + 1
+            state["last_ctx"] = total_ctx
             _maybe_context_alarm(total_ctx, state, now_ts, ctx_alarms)
         tcs = o.get("tool_calls")
         if isinstance(tcs, list) and tcs:
@@ -458,7 +514,17 @@ def _process_claude_event(
     alarms: list[str],
     ctx_alarms: list[str],
 ) -> None:
+    if o.get("isSidechain"):
+        return
     t = o.get("type")
+    if t == "system":
+        if o.get("subtype") == "compact_boundary":
+            state["compact_count"] = _int_or_zero(state.get("compact_count")) + 1
+            state["awaiting_compact_summary"] = True
+            state["ctx_last_alarm"] = 0.0
+            ctx_alarms.clear()
+        return
+
     ts = _parse_iso(str(o.get("timestamp") or "")) or now_ts
     msg = o.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
@@ -472,6 +538,7 @@ def _process_claude_event(
                 + _int_or_zero(usage.get("cache_creation_input_tokens"))
             )
             if total_ctx > 0:
+                state["last_ctx"] = total_ctx
                 _maybe_context_alarm(total_ctx, state, now_ts, ctx_alarms)
         if isinstance(content, list):
             tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -488,6 +555,16 @@ def _process_claude_event(
         return
 
     if t == "user":
+        if o.get("isCompactSummary"):
+            if state.get("awaiting_compact_summary"):
+                state["awaiting_compact_summary"] = False
+            else:
+                state["compact_count"] = max(1, _int_or_zero(state.get("compact_count")) + 1)
+            state["ctx_last_alarm"] = 0.0
+            ctx_alarms.clear()
+            state["tool_burst"] = 0
+            state["err_streak"] = 0
+            return
         if isinstance(content, list):
             has_tool_result = False
             for b in content:
@@ -581,38 +658,53 @@ def handle_payload(
     )
     sid8 = sid[:8]
 
-    pending_advisory = _pop_pending_advisory(sid8, now_ts) if sid8 else None
     telemetry_off = bool(cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists())
 
     alarms: list[str] = []
     ctx_alarms: list[str] = []
-    if not telemetry_off and transcript is not None and transcript.is_file():
-        state = _load_state(sid8)
+    pending_advisory: str | None = None
+    with _try_session_lock(sid8) as acquired:
+        if not acquired:
+            return {}
+        pending_advisory = _pop_pending_advisory(sid8, now_ts) if sid8 else None
+        if not telemetry_off and transcript is not None and transcript.is_file():
+            state = _load_state(sid8)
 
-        prev_offset = int(state.get("offset", -1))
-        objs, new_offset = _read_new_lines(transcript, prev_offset)
-        if new_offset != prev_offset:
-            state["offset"] = new_offset
+            prev_offset = int(state.get("offset", -1))
+            objs, new_offset = _read_new_lines(transcript, prev_offset)
+            if new_offset != prev_offset:
+                state["offset"] = new_offset
 
-        # First attach mid-session (large existing file): seed bg_starts/offset silently so we
-        # never fire stale alarms for work that happened before the hook was attached.
-        is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
+            # Seed compact_count if attaching to a resumed post-compact file whose header
+            # predates INITIAL_TAIL_BYTES (D3).
+            if prev_offset < 0 and new_offset > INITIAL_TAIL_BYTES and _int_or_zero(state.get("compact_count")) == 0:
+                try:
+                    with transcript.open("rb") as fh:
+                        head_chunk = fh.read(4096)
+                    if b'"isCompactSummary":true' in head_chunk or b'"isCompactSummary": true' in head_chunk:
+                        state["compact_count"] = 1
+                except OSError:
+                    pass
 
-        for o in objs:
-            if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
-                _process_agy_event(o, state, now_ts, alarms, ctx_alarms)
-            elif o.get("type") in ("assistant", "user"):
-                _process_claude_event(o, state, now_ts, alarms, ctx_alarms)
+            # First attach mid-session (large existing file): seed bg_starts/offset/compact_count
+            # silently so we never fire stale alarms for work that happened before hook attach.
+            is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
 
-        if is_mid_session_attach:
-            alarms.clear()
-            ctx_alarms.clear()
-            state["tool_burst"] = 0
-            state["err_streak"] = 0
-            state["pending_tools"] = []
-            state["ctx_last_alarm"] = 0.0
+            for o in objs:
+                if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
+                    _process_agy_event(o, state, now_ts, alarms, ctx_alarms)
+                elif o.get("type") in ("assistant", "user", "system"):
+                    _process_claude_event(o, state, now_ts, alarms, ctx_alarms)
 
-        _save_state(sid8, state)
+            if is_mid_session_attach:
+                alarms.clear()
+                ctx_alarms.clear()
+                state["tool_burst"] = 0
+                state["err_streak"] = 0
+                state["pending_tools"] = []
+                state["ctx_last_alarm"] = 0.0
+
+            _save_state(sid8, state)
 
     all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms + ctx_alarms
     if not all_alarms:
