@@ -213,6 +213,40 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
         )
         assert turn_b.get("injectSteps"), turn_b
 
+        # Long turn (>256 KB of tool output after USER_INPUT) MUST still dedupe to {}!
+        with tr.open("a", encoding="utf-8") as fh:
+            for i in range(8):
+                fh.write(json.dumps({"type": "GENERIC", "content": f"chunk-{i}-" + ("x" * 45_000)}) + "\n")
+        assert _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=env,
+        ) == {}
+
+        # Even on cold cache with >300 KB after USER_INPUT, backward chunk scan still finds the same turn offset.
+        cold_env = {"AGY_HOOK_STATE_DIR": str(Path(tmp) / "cold"), "HOME": tmp}
+        cold_1 = _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=cold_env,
+        )
+        assert cold_1.get("injectSteps"), cold_1
+        assert _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=cold_env,
+        ) == {}
+
+        # A third identical USER_INPUT appended right after >300 KB of output MUST fire again!
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n")
+        turn_c = _invoke(
+            cmd_args,
+            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            env_extra=env,
+        )
+        assert turn_c.get("injectSteps"), turn_c
+
 
 def test_stop_mass_deletion_and_continuation_guard() -> None:
     stop_guard = SKILLS_HOOKS / "stop-mass-deletion-guard.py"

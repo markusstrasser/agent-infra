@@ -75,10 +75,41 @@ def _state_dir() -> Path:
     return Path(os.environ.get("AGY_HOOK_STATE_DIR", "/tmp/agy-hook-seen"))
 
 
-def _latest_user_turn_token(transcript_path: str) -> str:
+def _scan_last_user_input(
+    fh: Any, start: int, end: int, *, skip_first_partial: bool = False
+) -> tuple[int, int]:
+    """Scan `[start, end)` in binary file `fh` for the last complete USER_INPUT line.
+
+    Returns `(last_user_offset, complete_end_offset)` where `complete_end_offset` is the
+    byte offset after the last newline observed (so partial trailing lines are rescanned).
+    """
+    if start >= end:
+        return -1, start
+    fh.seek(start)
+    if skip_first_partial and start > 0:
+        # Advance to the next newline so we never split a line when starting mid-file.
+        fh.readline()
+    base = fh.tell()
+    if base >= end:
+        return -1, base
+    data = fh.read(end - base)
+    last_off = -1
+    pos = 0
+    complete_end = base
+    for line in data.splitlines(keepends=True):
+        if line.endswith(b"\n"):
+            if b'"USER_INPUT"' in line and b'"type"' in line:
+                last_off = base + pos
+            complete_end = base + pos + len(line)
+        pos += len(line)
+    return last_off, complete_end
+
+
+def _latest_user_turn_token(transcript_path: str, *, conversation_id: str = "") -> str:
     """Return a cheap per-turn token (byte offset of the latest USER_INPUT line) so repeating
     an identical prompt ('continue', 'continue') fires PreInvocation hooks on the new turn
-    while multiple model calls within the same turn still dedupe."""
+    while multiple model calls within the same turn — including turns whose tool output
+    exceeds 256 KB — still dedupe."""
     if not transcript_path:
         return ""
     p = Path(transcript_path)
@@ -86,22 +117,79 @@ def _latest_user_turn_token(transcript_path: str) -> str:
         return ""
     try:
         size = p.stat().st_size
-        read_start = max(0, size - 262_144)
-        with p.open("rb") as fh:
-            if read_start > 0:
-                fh.seek(read_start)
-                fh.readline()
-            base = fh.tell()
-            data = fh.read()
-        last_off = -1
-        pos = 0
-        for line in data.splitlines(keepends=True):
-            if b'"USER_INPUT"' in line and b'"type"' in line:
-                last_off = base + pos
-            pos += len(line)
-        return str(last_off) if last_off >= 0 else ""
     except OSError:
         return ""
+
+    safe_cid = "".join(c for c in (conversation_id or "default") if c.isalnum() or c in "-_")[:48] or "default"
+    path_sig = hashlib.sha256(str(p).encode("utf-8", errors="replace")).hexdigest()[:10]
+    cache_dir = _state_dir()
+    cache_file = cache_dir / f"{safe_cid}-{path_sig}.turn.json"
+
+    cached_scanned = -1
+    cached_off = -1
+    try:
+        if cache_file.is_file():
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("path") == str(p):
+                sc = int(raw.get("scanned_to", -1))
+                lo = int(raw.get("last_off", -1))
+                if 0 <= sc <= size and lo >= 0:
+                    cached_scanned = sc
+                    cached_off = lo
+    except (OSError, ValueError):
+        pass
+
+    last_off = cached_off
+    complete_end = cached_scanned
+    chunk_size = 262_144
+    max_backscan = 16 * 1024 * 1024
+    try:
+        with p.open("rb") as fh:
+            if cached_scanned >= 0:
+                if size == cached_scanned:
+                    return str(cached_off)
+                delta_off, complete_end = _scan_last_user_input(
+                    fh, cached_scanned, size, skip_first_partial=False
+                )
+                if delta_off >= 0:
+                    last_off = delta_off
+            else:
+                # Cold start or truncated file: scan backward in 256 KB windows until USER_INPUT is found.
+                end = size
+                floor = max(0, size - max_backscan)
+                complete_end = size
+                first_window = True
+                while end > floor:
+                    start = max(floor, end - chunk_size)
+                    win_off, win_end = _scan_last_user_input(
+                        fh, start, end, skip_first_partial=(start > 0)
+                    )
+                    if first_window:
+                        complete_end = win_end
+                        first_window = False
+                    if win_off >= 0:
+                        last_off = win_off
+                        break
+                    if start == 0:
+                        break
+                    # Overlap slightly so a line straddling the boundary isn't dropped.
+                    end = min(end - 1, start + 4096)
+    except OSError:
+        return str(cached_off) if cached_off >= 0 else ""
+
+    if last_off >= 0:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = cache_dir / f".{cache_file.name}.{os.getpid()}.tmp"
+            tmp.write_text(
+                json.dumps({"path": str(p), "scanned_to": complete_end, "last_off": last_off}),
+                encoding="utf-8",
+            )
+            tmp.replace(cache_file)
+        except OSError:
+            pass
+        return str(last_off)
+    return ""
 
 
 def _dedupe_pre_invocation(
@@ -433,7 +521,8 @@ def handle(
             "\0".join([*commands, *(f"{s}:{c}" for s, c in conditional_list), *repo_hook_list]).encode("utf-8")
         ).hexdigest()
         turn_token = _latest_user_turn_token(
-            str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+            str(payload.get("transcriptPath") or payload.get("transcript_path") or ""),
+            conversation_id=str(payload.get("conversationId") or ""),
         )
         if _dedupe_pre_invocation(
             str(payload.get("conversationId") or ""),
