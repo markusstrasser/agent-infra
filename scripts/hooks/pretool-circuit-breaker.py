@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
-"""pretool-circuit-breaker.py — mechanical PreToolUse circuit breakers (STOP, 3-strike CLI --help, polling).
+"""pretool-circuit-breaker.py — mechanical PreToolUse circuit breakers (STOP, ML spend gate, 3-strike CLI --help, polling).
 
 Stdlib-only, zero-LLM, fail-open on internal errors, zero subprocesses on happy path.
 Supports both Claude Code (`--dialect claude`, exit 2 + stderr on deny) and
 Antigravity (`--dialect agy`, exit 0 + `{"decision":"deny","reason":...}`).
 
-Three deterministic circuit breakers (Fable A9 remediation):
+Four deterministic circuit breakers (Fable A9 remediation):
   1. Mid-turn STOP file: checks `~/.claude/STOP/{session_id, session_id[:8], project_slug}`
      on EVERY PreToolUse; if present, immediately denies with the STOP file's text.
      Unconditional (never disabled by `.claude/telemetry-alarm-off`).
-  2. 3-strike CLI `--help` guard: tracks consecutive non-zero exits of `cloud.py`,
+  2. Artifact-keyed Pre-Spend ML Diagnostic Gate (`ml_diag_gate.py`): intercepts live paid
+     `modal run` ML training launches (`modal_ppo.py`, `train*.py`, etc. without `--dry-run`,
+     `--smoke`, or `--max-dollars <= 0.50`) and requires a fresh (<48h) machine-written JSON
+     receipt (`~/.cache/<project>/diag-receipt-latest.json` or repo-local) with valid
+     `git_sha`, `created_utc`, `eval_roots_valid`, `mech_interp_ok`, `trace_autopsy_done`,
+     `frontier_checked` (+ `frontier_refs` / `lever_justification`), and finite non-null metrics.
+     Unconditional (never disabled by `.claude/telemetry-alarm-off`); fails open on corrupt JSON.
+  3. 3-strike CLI `--help` guard: tracks consecutive non-zero exits of `cloud.py`,
      `land.py`, `modal`, `cargo`, and `git` via an O(delta) transcript cursor
      (separate state dir from `transcript-telemetry-alarm.py` so cursors never race).
      Blocks the 4th consecutive attempt of the same CLI until `<tool> --help` / `-h` / `help`
      is run (which is always allowed and unlocks the CLI). Resets on exit 0 or new user turn;
      exempts normal edit->`cargo test` TDD loops (unless CLI usage error) and benign exit-1
      `git` predicates (`git grep`, `git diff --quiet`, `git check-ignore`, `git merge-base --is-ancestor`).
-  3. `manage_task(Action="status")` polling breaker: blocks >=2 consecutive status polls on
+  4. `manage_task(Action="status")` polling breaker: blocks >=2 consecutive status polls on
      the same `TaskId` within 90s with no intervening non-poll call (`manage_task(list)` does
      not clear the poll state; real tools / `kill` / `send_input` do).
 """
 # Gov-ID: hook:pretool-circuit-breaker
-# goal: halt runaway agents mid-turn via STOP files, block 4th consecutive CLI guess until --help, and stop manage_task polling loops
+# goal: halt runaway agents mid-turn via STOP files, gate paid ML training on fresh diag receipts, block 4th consecutive CLI guess until --help, and stop manage_task polling loops
 # verifier: scripts/hooks/test_pretool_circuit_breaker.py
 # blast_radius: shared
 from __future__ import annotations
@@ -485,7 +492,17 @@ def evaluate(
     if stop_reason:
         return stop_reason
 
-    # Repo opt-out applies only to telemetry-driven heuristic breakers (never STOP).
+    # 2. Artifact-keyed Pre-Spend ML Diagnostic Gate (unconditional; never disabled by telemetry-alarm-off).
+    if tool_name in ("run_command", "Bash"):
+        ml_cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if "modal" in ml_cmd.lower():
+            from ml_diag_gate import check_ml_spend_gate
+
+            ml_deny = check_ml_spend_gate(ml_cmd, cwd=cwd, now=now_ts)
+            if ml_deny:
+                return ml_deny
+
+    # Repo opt-out applies only to telemetry-driven heuristic breakers (never STOP or ML spend gate).
     if cwd and (Path(cwd) / ".claude" / "telemetry-alarm-off").exists():
         return None
 

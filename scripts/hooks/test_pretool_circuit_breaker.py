@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parent / "pretool-circuit-breaker.py"
@@ -670,3 +671,248 @@ def test_edit_fix_loop_exempts_land_and_git_while_usage_errors_still_lock(monkey
     )
     assert blocked is not None
     assert "land.py" in blocked
+
+
+# ── Breaker 4: Artifact-keyed Pre-Spend ML Diagnostic Gate ────────────────────
+
+ML_GATE = Path(__file__).resolve().parent / "ml_diag_gate.py"
+
+
+def _valid_receipt(now_ts: float = 1_796_500_000.0, **overrides) -> dict:
+    created = datetime.fromtimestamp(now_ts - 3600.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = {
+        "schema_version": "ml-diag-receipt/1",
+        "project": "arena",
+        "git_sha": "9177e13c",
+        "created_utc": created,
+        "producer": "arena_bots.learner.diagnose",
+        "artifacts": [{"path": "~/.cache/arena/models/doe-w5b-ppo-latest.vm.arena", "sha256": "8f1fbd7f"}],
+        "eval_roots_valid": True,
+        "mech_interp_ok": True,
+        "trace_autopsy_done": True,
+        "frontier_checked": True,
+        "frontier_refs": ["arXiv:2510.13786"],
+        "lever_justification": "Fixed-bank GRU probe + deployment decode autopsy complete before spend.",
+        "metrics": {"probe_r2": 0.81, "dead_btns_greedy": 0, "eval_root_min": 900000},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_ml_spend_gate_target_classifier():
+    gate = _load_mod(ML_GATE, "ml_diag_gate_cls")
+
+    # Positive controls: training scripts/modules MUST be classified as training
+    for ref, is_mod in (
+        ("arena_bots.learner.modal_ppo", True),
+        ("bots/arena_bots/learner/modal_ppo.py", False),
+        ("scripts/train.py", False),
+        ("scripts/train_sft.py", False),
+        ("scripts/run_grpo.py", False),
+        ("scripts/finetune_lora.py", False),
+        ("scripts/fine_tune.py", False),
+        ("scripts/self_play.py", False),
+        ("scripts/bc_founder.py", False),
+        ("scripts/my_app.py::train_model", False),
+        ("bots/modal_ppo.py::e2_1_founder", False),
+    ):
+        assert gate.is_training_modal_target(ref, is_module=is_mod), f"expected training: {ref}"
+
+    # Negative controls: eval/diagnose/referee/non-ML targets MUST NOT be gated
+    for ref, is_mod in (
+        ("arena_bots.learner.diagnose", True),
+        ("arena_bots.learner.exploit_gate", True),
+        ("arena_bots.referee", True),
+        ("bots/referee.py", False),
+        ("scripts/eval_ppo.py", False),
+        ("scripts/diagnose_ppo.py", False),
+        ("scripts/test_train.py", False),
+        ("scripts/smoke_train.py", False),
+        ("bots/modal_ppo.py::eval_panel", False),
+        ("bots/modal_ppo.py::smoke_test", False),
+        ("scripts/transcribe.py", False),
+        ("app.py", False),
+        ("-", False),
+    ):
+        assert not gate.is_training_modal_target(ref, is_module=is_mod), f"unexpected training: {ref}"
+
+
+def test_ml_spend_gate_blocks_missing_stale_invalid_and_allows_bypasses_and_valid(monkeypatch, tmp_path: Path):
+    _setup_dirs(monkeypatch, tmp_path)
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("ML_DIAG_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("ML_DIAG_RECEIPT_PATH", raising=False)
+    mod = _load_mod(HOOK, "pretool_cb_ml_gate")
+
+    repo = tmp_path / "arena"
+    (repo / ".git").mkdir(parents=True)
+    now_ts = 1_796_500_000.0
+
+    def run_agy(cmd: str, cwd: Path = repo) -> str | None:
+        return mod.evaluate(
+            {
+                "conversationId": "ml-gate-1",
+                "cwd": str(cwd),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            dialect="agy",
+            now=now_ts,
+        )
+
+    real_arena_cmd = (
+        "ARENA_PPO_WHEEL=/tmp/w.whl PYTHONPATH=bots uv run --no-project "
+        "--with 'modal[api-proxy-support]==1.6.4' --with torch==2.15.0 "
+        "python -m modal run --detach -m arena_bots.learner.modal_ppo "
+        "--stage e2.2 --run-id test-1 --max-dollars 1.50"
+    )
+
+    # Positive control 1: missing receipt blocks paid launch (even with telemetry-alarm-off!)
+    (repo / ".claude").mkdir(parents=True, exist_ok=True)
+    (repo / ".claude" / "telemetry-alarm-off").write_text("", encoding="utf-8")
+    blocked = run_agy(real_arena_cmd)
+    assert blocked is not None
+    assert "Pre-spend ML diagnostic gate" in blocked
+    assert "diag-receipt-latest.json" in blocked
+    assert "arena_bots.learner.diagnose" in blocked
+
+    # Positive control 2: dollar cap > 0.50 and last-flag-wins still block
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.51") is not None
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.50 --max-dollars 2.00") is not None
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.25 && modal run bots/modal_ppo.py --max-dollars 1.50") is not None
+
+    # Negative controls: dry-run, smoke, <=$0.50, help, non-training, unrelated CLIs ALL allowed
+    assert run_agy(real_arena_cmd + " --dry-run") is None
+    assert run_agy("modal run bots/modal_ppo.py --dry-run=true") is None
+    assert run_agy("modal run bots/modal_ppo.py --smoke") is None
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars 0.50") is None
+    assert run_agy("modal run bots/modal_ppo.py --max-dollars=0.25") is None
+    assert run_agy("modal run bots/modal_ppo.py --help") is None
+    assert run_agy("modal run --help") is None
+    assert run_agy("modal run -m arena_bots.learner.diagnose --vm x.vm.arena") is None
+    assert run_agy("modal run -m arena_bots.learner.exploit_gate") is None
+    assert run_agy("modal run bots/referee.py") is None
+    assert run_agy("modal run scripts/eval_ppo.py") is None
+    assert run_agy("modal app list") is None
+    assert run_agy("git status") is None
+    assert run_agy("cargo nextest run -p arena-core") is None
+    assert run_agy("python -m arena_bots.learner.modal_ppo --dry-run") is None
+
+    receipt_path = cache_dir / "arena" / "diag-receipt-latest.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Positive control 3: stale receipt (>48h) blocks
+    stale_ts = datetime.fromtimestamp(now_ts - 49 * 3600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=stale_ts)), encoding="utf-8")
+    stale_deny = run_agy(real_arena_cmd)
+    assert stale_deny is not None and "stale receipt" in stale_deny
+
+    # Positive control 4: future-dated receipt blocks
+    future_ts = datetime.fromtimestamp(now_ts + 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=future_ts)), encoding="utf-8")
+    assert run_agy(real_arena_cmd) is not None
+
+    # Positive control 5: invalid field mutations each block
+    for bad_patch, expected_substr in (
+        ({"eval_roots_valid": False}, "eval_roots_valid"),
+        ({"mech_interp_ok": False}, "mech_interp_ok"),
+        ({"trace_autopsy_done": False}, "trace_autopsy_done"),
+        ({"frontier_checked": False}, "frontier_checked"),
+        ({"eval_roots_valid": 1}, "eval_roots_valid"),
+        ({"mech_interp_ok": "true"}, "mech_interp_ok"),
+        ({"git_sha": "TBD"}, "git_sha"),
+        ({"git_sha": None}, "git_sha"),
+        ({"frontier_refs": [], "lever_justification": ""}, "frontier_refs"),
+        ({"frontier_refs": [], "lever_justification": "too short"}, "lever_justification"),
+        ({"metrics": {"probe_r2": None}}, "null machine metric"),
+    ):
+        receipt_path.write_text(json.dumps(_valid_receipt(now_ts, **bad_patch)), encoding="utf-8")
+        deny = run_agy(real_arena_cmd)
+        assert deny is not None and expected_substr in deny, f"expected deny on {bad_patch}, got {deny!r}"
+
+    # Positive control 6: NaN / Infinity in JSON machine metrics blocks (not silently accepted!)
+    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, metrics={"probe_r2": float("nan")})), encoding="utf-8")
+    nan_deny = run_agy(real_arena_cmd)
+    assert nan_deny is not None and "non-finite" in nan_deny
+
+    # Positive control 7: empty JSON object blocks
+    receipt_path.write_text("{}", encoding="utf-8")
+    assert run_agy(real_arena_cmd) is not None
+
+    # Negative control: valid fresh receipt with frontier_refs ALLOWS
+    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, lever_justification="")), encoding="utf-8")
+    assert run_agy(real_arena_cmd) is None
+
+    # Negative control: valid fresh receipt with lever_justification (no arXiv refs) ALLOWS
+    receipt_path.write_text(
+        json.dumps(_valid_receipt(now_ts, frontier_refs=[], lever_justification="ml-ladder: obs/action-repr fix verified on $0 probe")),
+        encoding="utf-8",
+    )
+    assert run_agy(real_arena_cmd) is None
+
+    # Repo-local receipt supersedes older stale cache receipt + `cd <repo> && modal run` resolves repo slug
+    receipt_path.write_text(json.dumps(_valid_receipt(now_ts, created_utc=stale_ts)), encoding="utf-8")
+    os.utime(receipt_path, (now_ts - 100, now_ts - 100))
+    local_receipt = repo / ".claude" / "cache" / "diag-receipt-latest.json"
+    local_receipt.parent.mkdir(parents=True, exist_ok=True)
+    local_receipt.write_text(json.dumps(_valid_receipt(now_ts)), encoding="utf-8")
+    os.utime(local_receipt, (now_ts, now_ts))
+    assert run_agy(f"cd {repo} && {real_arena_cmd}", cwd=tmp_path) is None
+
+    # Fail-open control: corrupt/truncated receipt JSON fails open (does not block)
+    local_receipt.write_text("{truncated-json", encoding="utf-8")
+    os.utime(local_receipt, (now_ts + 10, now_ts + 10))
+    assert run_agy(real_arena_cmd) is None
+
+    # Fail-open control: non-dict JSON root fails open
+    local_receipt.write_text("[1, 2, 3]", encoding="utf-8")
+    assert run_agy(real_arena_cmd) is None
+
+
+def test_ml_spend_gate_cli_subprocess_both_dialects_and_malformed_stdin(tmp_path: Path):
+    env = os.environ.copy()
+    env["AGENT_STOP_DIR"] = str(tmp_path / "STOP")
+    env["PRETOOL_BREAKER_STATE_DIR"] = str(tmp_path / "state")
+    env["ML_DIAG_CACHE_DIR"] = str(tmp_path / "cache")
+    env.pop("ML_DIAG_RECEIPT_PATH", None)
+
+    cmd = "modal run bots/modal_ppo.py --stage e2.2 --max-dollars 1.50"
+
+    # Claude dialect: exit 2 + stderr BLOCKED
+    p_cl = subprocess.run(
+        [sys.executable, str(HOOK), "--dialect", "claude"],
+        input=json.dumps({"session_id": "s1", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_cl.returncode == 2
+    assert "Pre-spend ML diagnostic gate" in p_cl.stderr
+
+    # Agy dialect: exit 0 + {"decision":"deny","reason":...}
+    p_agy = subprocess.run(
+        [sys.executable, str(HOOK), "--dialect", "agy"],
+        input=json.dumps({"conversationId": "s1", "cwd": str(tmp_path), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_agy.returncode == 0
+    out_agy = json.loads(p_agy.stdout)
+    assert out_agy["decision"] == "deny"
+    assert "Pre-spend ML diagnostic gate" in out_agy["reason"]
+
+    # Malformed stdin fails open on BOTH dialects
+    for dialect in ("claude", "agy"):
+        p_bad = subprocess.run(
+            [sys.executable, str(HOOK), "--dialect", dialect],
+            input="{not valid json",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_bad.returncode == 0
+        if dialect == "agy":
+            assert json.loads(p_bad.stdout) == {"decision": "allow"}
