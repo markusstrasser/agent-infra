@@ -431,6 +431,64 @@ def test_manage_task_polling_breaker_blocks_consecutive_and_resets_properly(monk
     assert call("manage_task", {"Action": "status", "TaskId": "s/task-2"}, t0 + 145) is None
 
 
+def test_manage_task_polling_breaker_blocks_round_robin_wait_tools_and_5min_rate_cap(monkeypatch, tmp_path: Path):
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_poll_rate")
+    tr = tmp_path / "poll_rate.jsonl"
+    sid = "poll-rate-1"
+    t0 = 1_800_000_000.0
+
+    def call(tool: str, args: dict, now: float) -> str | None:
+        return mod.evaluate(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": sid,
+                "cwd": str(tmp_path),
+                "transcriptPath": str(tr),
+                "toolCall": {"id": "p", "name": tool, "args": args},
+            },
+            dialect="agy",
+            now=now,
+        )
+
+    # Positive control 1: round-robin A -> B -> A within 90s MUST block A (not cleared by polling B)
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0) is None
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-b"}, t0 + 5) is None
+    blocked_rr = call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 10)
+    assert blocked_rr is not None
+    assert "Polling circuit breaker" in blocked_rr
+    assert "s/task-a" in blocked_rr
+
+    # Positive control 2: wait/coord tools (read_board, schedule, manage_subagents) do NOT clear poll streak
+    assert call("read_board", {"since": 1}, t0 + 15) is None
+    assert call("schedule", {"DurationSeconds": 30, "Prompt": "check"}, t0 + 16) is None
+    assert call("manage_subagents", {"Action": "list"}, t0 + 17) is None
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 20) is not None
+
+    # Positive control 3: sliding-window cap (3/5m) blocks 4th status poll on same TaskId EVEN with read_file between!
+    assert call("read_file", {"Path": "/tmp/a.py"}, t0 + 30) is None
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 40) is None  # 2nd
+    assert call("read_file", {"Path": "/tmp/b.py"}, t0 + 50) is None
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 60) is None  # 3rd
+    assert call("read_file", {"Path": "/tmp/c.py"}, t0 + 70) is None
+    blocked_rate = call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 80)  # 4th in 80s -> BLOCKED
+    assert blocked_rate is not None
+    assert "limit 3/5m" in blocked_rate
+    assert "s/task-a" in blocked_rate
+
+    # Negative control: different TaskId (task-c) is still allowed while task-a is rate-limited
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-c"}, t0 + 85) is None
+
+    # Window expiry: >300s after t0 frees the oldest slot so task-a is allowed again
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 305) is None
+
+    # Re-hit cap (now [t0+40, t0+60, t0+305]) -> 4th at t0+315 after read_file is blocked, then <USER_REQUEST> unlocks
+    assert call("read_file", {"Path": "/tmp/d.py"}, t0 + 310) is None
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 315) is not None
+    _append(tr, {"type": "USER_INPUT", "content": "<USER_REQUEST>check task-a now</USER_REQUEST>"})
+    assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 320) is None
+
+
 def test_background_task_failures_and_user_turn_reset(monkeypatch, tmp_path: Path):
     _setup_dirs(monkeypatch, tmp_path)
     mod = _load_mod(HOOK, "pretool_cb_bg")

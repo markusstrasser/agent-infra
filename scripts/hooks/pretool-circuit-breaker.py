@@ -32,9 +32,13 @@ Five deterministic circuit breakers / detectors (Fable A9 & #105 remediation):
      is run (which is always allowed and unlocks the CLI). Resets on exit 0 or new user turn;
      exempts normal edit->`cargo test` TDD loops (unless CLI usage error) and benign exit-1
      `git` predicates (`git grep`, `git diff --quiet`, `git check-ignore`, `git merge-base --is-ancestor`).
-  5. `manage_task(Action="status")` polling breaker: blocks >=2 consecutive status polls on
-     the same `TaskId` within 90s with no intervening non-poll call (`manage_task(list)` does
-     not clear the poll state; real tools / `kill` / `send_input` do).
+  5. `manage_task(Action="status")` polling breaker:
+     (a) blocks >=2 status polls on the same `TaskId` within 90s across an uninterrupted
+         poll/wait streak (not bypassed by round-robin polling another TaskId or by
+         `manage_task(list)`, `schedule`, `manage_subagents`, `read_board`, `swarm_wait`);
+     (b) enforces a per-`TaskId` sliding-window cap of 3 status polls per 5 minutes (300s)
+         even with intervening `read_file`/`run_command` calls (`kill`/`send_input` or a
+         new human turn resets it).
 """
 # Gov-ID: hook:pretool-circuit-breaker
 # goal: halt runaway agents mid-turn via STOP files, gate paid ML training on sha256-verified ml-diag-receipt/2 + canonical tools, warn on scratch bypasses, block 4th CLI guess until --help, and stop manage_task polling loops
@@ -71,6 +75,8 @@ from cli_breaker_lib import (
 
 CLI_ERR_STRIKE_LIMIT = 3
 POLL_WINDOW_S = 90.0
+POLL_RATE_WINDOW_S = 300.0
+POLL_RATE_MAX = 3
 INITIAL_TAIL_BYTES = 131_072
 MID_SESSION_ATTACH_BYTES = 16_384
 
@@ -83,6 +89,7 @@ _EXIT_CODE_RE = re.compile(r"^(?:Command exited with code|Exit code)\s+(\d+)\.?\
 _GIT_FATAL_RE = re.compile(r"\bfatal:|\busage:", re.IGNORECASE)
 _STOP_WRITER_RE = re.compile(r"^STOP\s*\([^)]*\bfrom\s+([A-Za-z0-9._-]+)\):", re.IGNORECASE)
 _STOP_EXEMPT_TOOLS = frozenset({"read_board", "post_message", "swarm_wait", "send_message", "SendMessage"})
+_POLL_NON_WORK_TOOLS = frozenset({"manage_subagents", "schedule", "read_board", "swarm_wait"})
 _GENERIC_WRITERS = frozenset({"operator", "agent", "user", "human"})
 
 
@@ -108,7 +115,8 @@ def _default_state() -> dict[str, Any]:
         "claude_tool_starts": {},
         "cli_streaks": {},
         "cli_edited_since": {},
-        "last_poll": None,
+        "poll_streak_tasks": {},
+        "task_poll_ts": {},
     }
 
 
@@ -139,6 +147,12 @@ def _save_state(sid_key: str, state: dict[str, Any]) -> None:
         if len(state.get("claude_tool_starts") or {}) > 64:
             keys = list(state["claude_tool_starts"].keys())[-64:]
             state["claude_tool_starts"] = {k: state["claude_tool_starts"][k] for k in keys}
+        if len(state.get("poll_streak_tasks") or {}) > 64:
+            keys = list(state["poll_streak_tasks"].keys())[-64:]
+            state["poll_streak_tasks"] = {k: state["poll_streak_tasks"][k] for k in keys}
+        if len(state.get("task_poll_ts") or {}) > 64:
+            keys = list(state["task_poll_ts"].keys())[-64:]
+            state["task_poll_ts"] = {k: state["task_poll_ts"][k] for k in keys}
         p = _state_file(sid_key)
         tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -313,7 +327,8 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any]) -> None:
         if "<USER_REQUEST>" in c:
             state["cli_streaks"] = {}
             state["cli_edited_since"] = {}
-            state["last_poll"] = None
+            state["poll_streak_tasks"] = {}
+            state["task_poll_ts"] = {}
         return
 
     if t == "PLANNER_RESPONSE":
@@ -424,11 +439,13 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
             if not has_tool_result and not o.get("isMeta"):
                 state["cli_streaks"] = {}
                 state["cli_edited_since"] = {}
-                state["last_poll"] = None
+                state["poll_streak_tasks"] = {}
+                state["task_poll_ts"] = {}
         elif isinstance(content, str) and not o.get("isMeta"):
             state["cli_streaks"] = {}
             state["cli_edited_since"] = {}
-            state["last_poll"] = None
+            state["poll_streak_tasks"] = {}
+            state["task_poll_ts"] = {}
 
 
 def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
@@ -553,51 +570,99 @@ def _evaluate_deny(
 
     sid_key = sid or (Path(transcript_path).stem if transcript_path else "") or "default"
 
-    # 3. Polling circuit breaker (`manage_task(Action="status")` >=2x on same TaskId within 90s).
+    # 3. Polling circuit breaker (`manage_task(Action="status")`):
+    #    (a) consecutive / round-robin / wait-interleaved repeat on same TaskId within 90s;
+    #    (b) >3 status polls on same TaskId in a 5-min sliding window even with intervening tools.
     if tool_name == "manage_task":
         action = unquote_json_str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         task_id = unquote_json_str(tool_args.get("TaskId") or tool_args.get("task_id") or "").strip()
         if action == "status" and task_id:
             state, _ = _load_state(sid_key)
-            last_poll = state.get("last_poll")
-            if isinstance(last_poll, dict) and last_poll.get("task_id") == task_id:
-                elapsed = now_ts - float(last_poll.get("ts") or 0.0)
+            streak = state.get("poll_streak_tasks")
+            if not isinstance(streak, dict):
+                streak = {}
+                state["poll_streak_tasks"] = streak
+            rate_map = state.get("task_poll_ts")
+            if not isinstance(rate_map, dict):
+                rate_map = {}
+                state["task_poll_ts"] = rate_map
+
+            # Layer A: same TaskId within 90s in an uninterrupted poll/wait streak (incl. A->B->A).
+            prev_ts = streak.get(task_id)
+            if prev_ts is not None:
+                elapsed = now_ts - float(prev_ts or 0.0)
                 if 0.0 <= elapsed <= POLL_WINDOW_S:
-                    # Check if a fresh human turn arrived since the last poll; if so, allow.
-                    if _sync_transcript(transcript_path, state) and state.get("last_poll") is None:
-                        state["last_poll"] = {"task_id": task_id, "ts": now_ts}
-                        _save_state(sid_key, state)
-                        return None
+                    if _sync_transcript(transcript_path, state) and not (state.get("poll_streak_tasks") or {}):
+                        streak = state.setdefault("poll_streak_tasks", {})
+                        rate_map = state.setdefault("task_poll_ts", {})
+                    else:
+                        return (
+                            f"BLOCKED: Polling circuit breaker — consecutive manage_task(Action='status') "
+                            f"poll on TaskId '{task_id}' ({elapsed:.0f}s after previous poll; window "
+                            f"{int(POLL_WINDOW_S)}s) with no intervening non-poll work. Background tasks "
+                            "wake you reactively on completion. Stop polling: do other independent work or "
+                            "END YOUR TURN (call no more tools) to wait reactively; use schedule() or "
+                            "NotificationTimeoutSeconds if you need a timeout."
+                        )
+
+            # Layer B: sliding-window cap per TaskId (max 3 polls / 300s even with intervening reads/cmds).
+            recent = [
+                float(t)
+                for t in (rate_map.get(task_id) or [])
+                if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
+            ]
+            if len(recent) >= POLL_RATE_MAX:
+                if _sync_transcript(transcript_path, state):
+                    rate_map = state.setdefault("task_poll_ts", {})
+                    streak = state.setdefault("poll_streak_tasks", {})
+                    recent = [
+                        float(t)
+                        for t in (rate_map.get(task_id) or [])
+                        if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
+                    ]
+                if len(recent) >= POLL_RATE_MAX:
                     return (
-                        f"BLOCKED: Polling circuit breaker — consecutive manage_task(Action='status') "
-                        f"poll on TaskId '{task_id}' ({elapsed:.0f}s after previous poll; window "
-                        f"{int(POLL_WINDOW_S)}s) with no intervening non-poll work. Background tasks "
-                        "wake you reactively on completion. Stop polling: do other independent work or "
-                        "END YOUR TURN (call no more tools) to wait reactively; use schedule() or "
-                        "NotificationTimeoutSeconds if you need a timeout."
+                        f"BLOCKED: Polling circuit breaker — TaskId '{task_id}' already polled "
+                        f"{len(recent)} times in the last {int(POLL_RATE_WINDOW_S)}s "
+                        f"(limit {POLL_RATE_MAX}/5m). Background tasks wake you reactively on "
+                        "completion; stop polling between other calls and END YOUR TURN to wait, "
+                        "or use schedule() / NotificationTimeoutSeconds."
                     )
-            state["last_poll"] = {"task_id": task_id, "ts": now_ts}
+
+            streak[task_id] = now_ts
+            recent.append(now_ts)
+            rate_map[task_id] = recent
             _save_state(sid_key, state)
             return None
         if action == "list":
             # Listing tasks is not real intervening work; preserve poll state so status->list->status cannot bypass.
             return None
-        # `kill` / `send_input` are real actions -> clear poll state if present.
+        # `kill` / `send_input` are real actions -> clear poll streak and rate history for that task.
         state, existed = _load_state(sid_key)
-        if existed and state.get("last_poll") is not None:
-            state["last_poll"] = None
-            _save_state(sid_key, state)
+        if existed:
+            dirty = False
+            if state.get("poll_streak_tasks"):
+                state["poll_streak_tasks"] = {}
+                dirty = True
+            rate_map = state.get("task_poll_ts")
+            if isinstance(rate_map, dict) and task_id and task_id in rate_map:
+                rate_map.pop(task_id, None)
+                dirty = True
+            if dirty:
+                _save_state(sid_key, state)
         return None
 
-    # Non-manage_task tool call: clear any consecutive poll streak if state exists.
+    # Non-manage_task tool call: wait/coord tools preserve poll streak; real tools clear only the streak
+    # (keeping the 5-min per-TaskId sliding-window cap intact).
     is_shell = tool_name in ("run_command", "Bash")
     is_edit = tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit")
+    clears_poll_streak = tool_name not in _POLL_NON_WORK_TOOLS
 
     if not is_shell:
         state, existed = _load_state(sid_key)
         dirty = False
-        if existed and state.get("last_poll") is not None:
-            state["last_poll"] = None
+        if existed and clears_poll_streak and state.get("poll_streak_tasks"):
+            state["poll_streak_tasks"] = {}
             dirty = True
         if is_edit and existed and any(int(v or 0) > 0 for v in (state.get("cli_streaks") or {}).values()):
             _mark_all_clis_edited(state)
@@ -611,8 +676,8 @@ def _evaluate_deny(
     clis = extract_tracked_clis(cmd)
     state, existed = _load_state(sid_key)
     dirty = False
-    if state.get("last_poll") is not None:
-        state["last_poll"] = None
+    if state.get("poll_streak_tasks"):
+        state["poll_streak_tasks"] = {}
         dirty = True
 
     if not clis:
