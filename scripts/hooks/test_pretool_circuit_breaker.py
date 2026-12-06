@@ -489,6 +489,79 @@ def test_manage_task_polling_breaker_blocks_round_robin_wait_tools_and_5min_rate
     assert call("manage_task", {"Action": "status", "TaskId": "s/task-a"}, t0 + 320) is None
 
 
+def test_sentinel_read_polling_breaker_blocks_unchanged_and_allows_source_and_changes(monkeypatch, tmp_path: Path):
+    _setup_dirs(monkeypatch, tmp_path)
+    mod = _load_mod(HOOK, "pretool_cb_read_poll")
+    tr = tmp_path / "read_poll.jsonl"
+    sid = "read-poll-1"
+    t0 = 1_800_000_000.0
+
+    def call_cl(tool: str, inp: dict, now: float, *, agent_id: str = "") -> str | None:
+        pl = {
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "cwd": str(tmp_path),
+            "transcript_path": str(tr),
+            "tool_name": tool,
+            "tool_input": inp,
+        }
+        if agent_id:
+            pl["agent_id"] = agent_id
+        return mod.evaluate(pl, dialect="claude", now=now)
+
+    # Negative control 1: existing source file (.py) is NEVER blocked even on rapid repeats!
+    src_py = tmp_path / "app.py"
+    src_py.write_text("print('hi')\n", encoding="utf-8")
+    for i in range(5):
+        assert call_cl("Read", {"file_path": str(src_py)}, t0 + i * 5) is None
+
+    # Positive control 1: missing .done file (ENOENT) polled twice consecutively within 90s -> BLOCKED
+    done_a = tmp_path / "merge_ing2.done"
+    done_b = tmp_path / "merge_rl.done"
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 30) is None
+    # Round-robin to done_b does NOT clear done_a streak (D10)
+    assert call_cl("Read", {"file_path": str(done_b)}, t0 + 35) is None
+    blocked_rr = call_cl("Read", {"file_path": str(done_a)}, t0 + 40)
+    assert blocked_rr is not None
+    assert "Read polling circuit breaker" in blocked_rr
+    assert "timeout 240" in blocked_rr  # D13: blocking wait hint, not "end turn"
+
+    # Positive control 2: pure `sleep 60` Bash call does NOT clear read poll streak (D9)!
+    assert call_cl("Bash", {"command": "sleep 60"}, t0 + 45) is None
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 50) is not None
+
+    # Negative control 2: once done_a IS created on disk (ENOENT -> exists), Read is IMMEDIATELY allowed!
+    done_a.write_text("ok\n", encoding="utf-8")
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 55) is None
+
+    # Negative control 3: concurrent subagent with distinct agent_id reading same unchanged sentinel is NOT blocked (D7)!
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 60, agent_id="sub-1") is None
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 62, agent_id="sub-2") is None
+
+    # Positive control 3: 5-min sliding cap (limit 3/5m) blocks 4th unchanged Read even with real Bash work between!
+    assert call_cl("Bash", {"command": "echo real_work"}, t0 + 65) is None
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 70) is None  # 2nd on existing file
+    assert call_cl("Bash", {"command": "echo real_work_2"}, t0 + 75) is None
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 80) is None  # 3rd
+    assert call_cl("Bash", {"command": "echo real_work_3"}, t0 + 85) is None
+    blocked_rate = call_cl("Read", {"file_path": str(done_a)}, t0 + 90)  # 4th -> BLOCKED
+    assert blocked_rate is not None
+    assert "limit 3/5m" in blocked_rate
+
+    # Escape hatch: compact_boundary lazily resets Read poll state on would-block path (D8)
+    _append(tr, {"type": "system", "subtype": "compact_boundary", "isSidechain": False})
+    assert call_cl("Read", {"file_path": str(done_a)}, t0 + 95) is None
+
+    # Relative path resolution against cwd (D11)
+    assert call_cl("Read", {"file_path": "merge_ing2.done"}, t0 + 100) is not None
+
+    # Negative control 4: large (>16KB) json file is outside sentinel scope -> allowed
+    big_json = tmp_path / "big.json"
+    big_json.write_text("{" + '"x":"' + ("a" * 20_000) + '"}', encoding="utf-8")
+    assert call_cl("Read", {"file_path": str(big_json)}, t0 + 110) is None
+    assert call_cl("Read", {"file_path": str(big_json)}, t0 + 112) is None
+
+
 def test_background_task_failures_and_user_turn_reset(monkeypatch, tmp_path: Path):
     _setup_dirs(monkeypatch, tmp_path)
     mod = _load_mod(HOOK, "pretool_cb_bg")

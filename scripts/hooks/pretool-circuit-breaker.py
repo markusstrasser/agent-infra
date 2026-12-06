@@ -32,13 +32,16 @@ Five deterministic circuit breakers / detectors (Fable A9 & #105 remediation):
      is run (which is always allowed and unlocks the CLI). Resets on exit 0 or new user turn;
      exempts normal edit->`cargo test` TDD loops (unless CLI usage error) and benign exit-1
      `git` predicates (`git grep`, `git diff --quiet`, `git check-ignore`, `git merge-base --is-ancestor`).
-  5. `manage_task(Action="status")` polling breaker:
-     (a) blocks >=2 status polls on the same `TaskId` within 90s across an uninterrupted
-         poll/wait streak (not bypassed by round-robin polling another TaskId or by
-         `manage_task(list)`, `schedule`, `manage_subagents`, `read_board`, `swarm_wait`);
-     (b) enforces a per-`TaskId` sliding-window cap of 3 status polls per 5 minutes (300s)
-         even with intervening `read_file`/`run_command` calls (`kill`/`send_input` or a
-         new human turn resets it).
+  5. `manage_task(Action="status")` & sentinel `Read` polling breakers:
+     (a) blocks >=2 `manage_task(Action="status")` polls on the same `TaskId` within 90s
+         across an uninterrupted poll/wait streak (not bypassed by round-robin polling or
+         `manage_task(list)`, `schedule`, `manage_subagents`, `read_board`, `swarm_wait`,
+         or pure `sleep N` commands), plus a 3/5m sliding-window cap per `TaskId`;
+     (b) blocks repeated `Read`/`read_file` polling on unchanged sentinel/status/missing
+         files (`ENOENT`, or `<16KB` non-source `.done`/`.status`/`.pid`/`.lock`/`.log`/
+         `.json`/`.jsonl`/`.tsv`/`ACTIVE`/`STOP`/`READY`/`HEARTBEAT`) using `(dev, ino,
+         mtime_ns, ctime_ns, size)` fingerprints (>=2 consecutively within 90s or >=4 in
+         5m), isolated per `agent_id`, with lazy transcript sync on compaction/human turn.
 """
 # Gov-ID: hook:pretool-circuit-breaker
 # goal: halt runaway agents mid-turn via STOP files, gate paid ML training on sha256-verified ml-diag-receipt/2 + canonical tools, warn on scratch bypasses, block 4th CLI guess until --help, and stop manage_task polling loops
@@ -50,6 +53,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -90,6 +94,11 @@ _GIT_FATAL_RE = re.compile(r"\bfatal:|\busage:", re.IGNORECASE)
 _STOP_WRITER_RE = re.compile(r"^STOP\s*\([^)]*\bfrom\s+([A-Za-z0-9._-]+)\):", re.IGNORECASE)
 _STOP_EXEMPT_TOOLS = frozenset({"read_board", "post_message", "swarm_wait", "send_message", "SendMessage"})
 _POLL_NON_WORK_TOOLS = frozenset({"manage_subagents", "schedule", "read_board", "swarm_wait"})
+_PURE_SLEEP_RE = re.compile(r"^\s*sleep\s+\d+(?:\.\d+)?\s*;?\s*$")
+_SENTINEL_MAX_BYTES = 16_384
+_SENTINEL_EXTS = frozenset({".done", ".status", ".pid", ".lock", ".log", ".json", ".jsonl", ".tsv"})
+_SENTINEL_NAMES = frozenset({"ACTIVE", "STOP", "STATUS", "READY", "HEARTBEAT"})
+_NONLOCAL_MOUNT_PREFIXES = ("/net/", "/mnt/", "/Network/")
 _GENERIC_WRITERS = frozenset({"operator", "agent", "user", "human"})
 
 
@@ -117,6 +126,8 @@ def _default_state() -> dict[str, Any]:
         "cli_edited_since": {},
         "poll_streak_tasks": {},
         "task_poll_ts": {},
+        "read_poll_streak": {},
+        "read_poll_ts": {},
     }
 
 
@@ -153,6 +164,12 @@ def _save_state(sid_key: str, state: dict[str, Any]) -> None:
         if len(state.get("task_poll_ts") or {}) > 64:
             keys = list(state["task_poll_ts"].keys())[-64:]
             state["task_poll_ts"] = {k: state["task_poll_ts"][k] for k in keys}
+        if len(state.get("read_poll_streak") or {}) > 64:
+            keys = list(state["read_poll_streak"].keys())[-64:]
+            state["read_poll_streak"] = {k: state["read_poll_streak"][k] for k in keys}
+        if len(state.get("read_poll_ts") or {}) > 64:
+            keys = list(state["read_poll_ts"].keys())[-64:]
+            state["read_poll_ts"] = {k: state["read_poll_ts"][k] for k in keys}
         p = _state_file(sid_key)
         tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -329,6 +346,8 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any]) -> None:
             state["cli_edited_since"] = {}
             state["poll_streak_tasks"] = {}
             state["task_poll_ts"] = {}
+            state["read_poll_streak"] = {}
+            state["read_poll_ts"] = {}
         return
 
     if t == "PLANNER_RESPONSE":
@@ -393,7 +412,14 @@ def _process_agy_event(o: dict[str, Any], state: dict[str, Any]) -> None:
 
 
 def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
+    if o.get("isSidechain"):
+        return
     t = o.get("type")
+    if t == "system":
+        if o.get("subtype") == "compact_boundary":
+            state["read_poll_streak"] = {}
+            state["read_poll_ts"] = {}
+        return
     msg = o.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
 
@@ -404,7 +430,7 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
             name = str(b.get("name") or "")
             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
             if name == "Bash":
-                cmd = str(inp.get("command") or "")
+                cmd = _normalize_shell_cmd(inp.get("command"))
                 tid = str(b.get("id") or "")
                 if tid:
                     state["claude_tool_starts"][tid] = cmd
@@ -417,6 +443,10 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
         return
 
     if t == "user":
+        if o.get("isCompactSummary"):
+            state["read_poll_streak"] = {}
+            state["read_poll_ts"] = {}
+            return
         if isinstance(content, list):
             has_tool_result = False
             for b in content:
@@ -441,11 +471,15 @@ def _process_claude_event(o: dict[str, Any], state: dict[str, Any]) -> None:
                 state["cli_edited_since"] = {}
                 state["poll_streak_tasks"] = {}
                 state["task_poll_ts"] = {}
+                state["read_poll_streak"] = {}
+                state["read_poll_ts"] = {}
         elif isinstance(content, str) and not o.get("isMeta"):
             state["cli_streaks"] = {}
             state["cli_edited_since"] = {}
             state["poll_streak_tasks"] = {}
             state["task_poll_ts"] = {}
+            state["read_poll_streak"] = {}
+            state["read_poll_ts"] = {}
 
 
 def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
@@ -462,7 +496,7 @@ def _sync_transcript(transcript_path: str, state: dict[str, Any]) -> bool:
         ot = o.get("type")
         if ot in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
             _process_agy_event(o, state)
-        elif ot in ("assistant", "user"):
+        elif ot in ("assistant", "user", "system"):
             _process_claude_event(o, state)
     if is_mid_session_attach:
         state["cli_streaks"] = {}
@@ -558,13 +592,57 @@ def _log_hook_error(exc: BaseException, dialect: str) -> None:
         pass
 
 
+def _normalize_shell_cmd(raw: Any) -> str:
+    """Normalize shell command string or Codex argv list to a plain string."""
+    if isinstance(raw, list):
+        return " ".join(str(x) for x in raw if x is not None)
+    return str(raw or "")
+
+
+def _resolve_read_target(raw_path: str, cwd: str, workspace_cwd: str = "") -> Path | None:
+    if not raw_path:
+        return None
+    p = Path(raw_path).expanduser()
+    base = cwd or workspace_cwd
+    if not p.is_absolute() and base:
+        p = Path(base) / p
+    try:
+        return p.resolve(strict=False)
+    except OSError:
+        return p
+
+
+def _sentinel_read_fingerprint(resolved: Path) -> tuple[bool, str, str]:
+    """Return `(is_sentinel_target, fingerprint, human_status)` for a Read path.
+
+    Scoped strictly to sentinel/status/artifact names (`.done`, `.status`, `.pid`,
+    `.lock`, `.log`, `.json`, `.jsonl`, `.tsv`, `ACTIVE`, `STOP`, `STATUS`, `READY`,
+    `HEARTBEAT`) that are either missing (`ENOENT`) or `<16KB`, so source files
+    (`.py`, `.rs`, `.md`, etc.) are never blocked even when missing.
+    """
+    if str(resolved).startswith(_NONLOCAL_MOUNT_PREFIXES):
+        return False, "", ""
+    if resolved.suffix.lower() not in _SENTINEL_EXTS and resolved.name not in _SENTINEL_NAMES:
+        return False, "", ""
+    try:
+        st = resolved.stat()
+    except FileNotFoundError:
+        return True, "ENOENT", "file still does not exist"
+    except OSError:
+        return False, "", ""
+    if st.st_size >= _SENTINEL_MAX_BYTES:
+        return False, "", ""
+    fp = f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_size}"
+    return True, fp, f"unchanged on disk ({st.st_size}B)"
+
+
 def _maybe_scratch_bypass(tool_name: str, tool_args: dict[str, Any]) -> bool:
     """Cheap O(1) pre-filter so normal tool calls never import ml_diag_gate or stat manifests."""
     if tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit"):
         fp = str(tool_args.get("Path") or tool_args.get("file_path") or "").lower()
         return fp.endswith(".py") and "scratch" in fp
     if tool_name in ("run_command", "Bash"):
-        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        cmd = _normalize_shell_cmd(tool_args.get("CommandLine") or tool_args.get("command"))
         low = cmd.lower()
         return ("python" in low and ("-c" in cmd or "<<" in cmd)) or ("scratch" in low and ".py" in low)
     return False
@@ -578,6 +656,8 @@ def _evaluate_deny(
     tool_name: str,
     tool_args: dict[str, Any],
     now_ts: float,
+    *,
+    agent_id: str = "",
 ) -> str | None:
     """Run all hard-deny circuit breakers and return a BLOCKED reason string, or None."""
     # 1. STOP-file mid-turn circuit breaker (unconditional; never opt-outable).
@@ -587,7 +667,7 @@ def _evaluate_deny(
 
     # 2. Artifact-keyed Pre-Spend ML Diagnostic Gate (unconditional; never disabled by telemetry-alarm-off).
     if tool_name in ("run_command", "Bash"):
-        ml_cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        ml_cmd = _normalize_shell_cmd(tool_args.get("CommandLine") or tool_args.get("command"))
         if "modal" in ml_cmd.lower():
             from ml_diag_gate import check_ml_spend_gate
 
@@ -600,6 +680,8 @@ def _evaluate_deny(
         return None
 
     sid_key = sid or (Path(transcript_path).stem if transcript_path else "") or "default"
+    # Isolate concurrent subagents that share a parent session_id (D7).
+    poll_sid_key = f"{sid_key[:20]}-{agent_id[:10]}" if agent_id else sid_key
 
     # 3. Polling circuit breaker (`manage_task(Action="status")`):
     #    (a) consecutive / round-robin / wait-interleaved repeat on same TaskId within 90s;
@@ -608,7 +690,7 @@ def _evaluate_deny(
         action = unquote_json_str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         task_id = unquote_json_str(tool_args.get("TaskId") or tool_args.get("task_id") or "").strip()
         if action == "status" and task_id:
-            state, _ = _load_state(sid_key)
+            state, _ = _load_state(poll_sid_key)
             streak = state.get("poll_streak_tasks")
             if not isinstance(streak, dict):
                 streak = {}
@@ -663,13 +745,13 @@ def _evaluate_deny(
             streak[task_id] = now_ts
             recent.append(now_ts)
             rate_map[task_id] = recent
-            _save_state(sid_key, state)
+            _save_state(poll_sid_key, state)
             return None
         if action == "list":
             # Listing tasks is not real intervening work; preserve poll state so status->list->status cannot bypass.
             return None
         # `kill` / `send_input` are real actions -> clear poll streak and rate history for that task.
-        state, existed = _load_state(sid_key)
+        state, existed = _load_state(poll_sid_key)
         if existed:
             dirty = False
             if state.get("poll_streak_tasks"):
@@ -680,40 +762,142 @@ def _evaluate_deny(
                 rate_map.pop(task_id, None)
                 dirty = True
             if dirty:
-                _save_state(sid_key, state)
+                _save_state(poll_sid_key, state)
         return None
 
-    # Non-manage_task tool call: wait/coord tools preserve poll streak; real tools clear only the streak
-    # (keeping the 5-min per-TaskId sliding-window cap intact).
+    # 3b. Unchanged-file sentinel `Read`/`read_file` polling breaker (D7-D13).
+    if tool_name in ("Read", "read_file"):
+        raw_path = unquote_json_str(tool_args.get("Path") or tool_args.get("file_path") or "").strip()
+        resolved = _resolve_read_target(raw_path, cwd, workspace_cwd)
+        if resolved is not None:
+            is_sentinel, fp, status_note = _sentinel_read_fingerprint(resolved)
+            if is_sentinel:
+                start_k = str(tool_args.get("StartLine") or tool_args.get("offset") or "")
+                end_k = str(tool_args.get("EndLine") or tool_args.get("limit") or "")
+                rkey = f"{resolved}|{start_k}|{end_k}"
+                state, _ = _load_state(poll_sid_key)
+                r_streak = state.get("read_poll_streak")
+                if not isinstance(r_streak, dict):
+                    r_streak = {}
+                    state["read_poll_streak"] = r_streak
+                r_rate = state.get("read_poll_ts")
+                if not isinstance(r_rate, dict):
+                    r_rate = {}
+                    state["read_poll_ts"] = r_rate
+
+                # If file changed on disk since last read (e.g. ENOENT -> created or mtime/size changed), reset and allow.
+                prev_streak = r_streak.get(rkey)
+                if isinstance(prev_streak, dict) and prev_streak.get("fp") != fp:
+                    r_streak.pop(rkey, None)
+                    prev_streak = None
+                prev_rate = r_rate.get(rkey)
+                if isinstance(prev_rate, dict) and prev_rate.get("fp") != fp:
+                    r_rate.pop(rkey, None)
+                    prev_rate = None
+
+                # Layer A: consecutive / round-robin / sleep-interleaved repeat on unchanged sentinel within 90s.
+                if isinstance(prev_streak, dict):
+                    elapsed = now_ts - float(prev_streak.get("ts") or 0.0)
+                    if 0.0 <= elapsed <= POLL_WINDOW_S:
+                        if _sync_transcript(transcript_path, state) and not (state.get("read_poll_streak") or {}):
+                            r_streak = state.setdefault("read_poll_streak", {})
+                            r_rate = state.setdefault("read_poll_ts", {})
+                            prev_rate = r_rate.get(rkey)
+                        else:
+                            qpath = shlex.quote(str(resolved))
+                            wait_hint = (
+                                f"timeout 240 bash -c 'until [ -f {qpath} ]; do sleep 15; done'"
+                                if fp == "ENOENT"
+                                else f"timeout 240 bash -c 'old=$(stat -f %m:%z {qpath} 2>/dev/null); while [ \"$(stat -f %m:%z {qpath} 2>/dev/null)\" = \"$old\" ]; do sleep 15; done'"
+                            )
+                            return (
+                                f"BLOCKED: Read polling circuit breaker — '{resolved.name}' is {status_note} "
+                                f"({elapsed:.0f}s after previous identical Read; window {int(POLL_WINDOW_S)}s). "
+                                f"Stop polling status/sentinel files with Read: use Monitor or one blocking wait "
+                                f"(`{wait_hint}`) before re-reading; checkpoint and hand off only for waits >30 min."
+                            )
+
+                # Layer B: sliding-window cap (max 3 unchanged Reads / 5 min even with intervening work).
+                recent_r = [
+                    float(t)
+                    for t in ((prev_rate.get("ts") if isinstance(prev_rate, dict) else None) or [])
+                    if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
+                ]
+                if len(recent_r) >= POLL_RATE_MAX:
+                    if _sync_transcript(transcript_path, state):
+                        r_streak = state.setdefault("read_poll_streak", {})
+                        r_rate = state.setdefault("read_poll_ts", {})
+                        prev_rate = r_rate.get(rkey)
+                        recent_r = [
+                            float(t)
+                            for t in ((prev_rate.get("ts") if isinstance(prev_rate, dict) else None) or [])
+                            if 0.0 <= (now_ts - float(t)) <= POLL_RATE_WINDOW_S
+                        ]
+                    if len(recent_r) >= POLL_RATE_MAX:
+                        qpath = shlex.quote(str(resolved))
+                        return (
+                            f"BLOCKED: Read polling circuit breaker — '{resolved.name}' ({status_note}) "
+                            f"already Read {len(recent_r)} times unchanged in the last {int(POLL_RATE_WINDOW_S)}s "
+                            f"(limit {POLL_RATE_MAX}/5m). Stop polling with Read: use Monitor or one blocking wait "
+                            f"(`timeout 240 bash -c 'until [ -f {qpath} ]; do sleep 15; done'`) instead; "
+                            "checkpoint and hand off only for waits >30 min."
+                        )
+
+                r_streak[rkey] = {"fp": fp, "ts": now_ts}
+                recent_r.append(now_ts)
+                r_rate[rkey] = {"fp": fp, "ts": recent_r}
+                _save_state(poll_sid_key, state)
+                return None
+
+    # Non-manage_task / non-sentinel tool call: wait/coord tools preserve poll streaks; real tools
+    # clear consecutive streaks (keeping 5-min sliding-window caps intact).
     is_shell = tool_name in ("run_command", "Bash")
     is_edit = tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit")
     clears_poll_streak = tool_name not in _POLL_NON_WORK_TOOLS
 
     if not is_shell:
-        state, existed = _load_state(sid_key)
+        state, existed = _load_state(poll_sid_key)
         dirty = False
-        if existed and clears_poll_streak and state.get("poll_streak_tasks"):
-            state["poll_streak_tasks"] = {}
-            dirty = True
-        if is_edit and existed and any(int(v or 0) > 0 for v in (state.get("cli_streaks") or {}).values()):
-            _mark_all_clis_edited(state)
-            dirty = True
+        if existed and clears_poll_streak:
+            if state.get("poll_streak_tasks"):
+                state["poll_streak_tasks"] = {}
+                dirty = True
+            if state.get("read_poll_streak"):
+                state["read_poll_streak"] = {}
+                dirty = True
+        if is_edit and existed:
+            raw_ep = unquote_json_str(tool_args.get("Path") or tool_args.get("file_path") or "").strip()
+            ep_resolved = _resolve_read_target(raw_ep, cwd, workspace_cwd) if raw_ep else None
+            if ep_resolved is not None and isinstance(state.get("read_poll_ts"), dict):
+                prefix = f"{ep_resolved}|"
+                drop_keys = [k for k in state["read_poll_ts"] if k.startswith(prefix)]
+                for k in drop_keys:
+                    state["read_poll_ts"].pop(k, None)
+                    dirty = True
+            if any(int(v or 0) > 0 for v in (state.get("cli_streaks") or {}).values()):
+                _mark_all_clis_edited(state)
+                dirty = True
         if dirty:
-            _save_state(sid_key, state)
+            _save_state(poll_sid_key, state)
         return None
 
     # 4. 3-strike CLI `--help` circuit breaker on shell tools (`run_command` / `Bash`).
-    cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+    cmd = _normalize_shell_cmd(tool_args.get("CommandLine") or tool_args.get("command"))
+    is_pure_sleep = bool(_PURE_SLEEP_RE.match(cmd))
     clis = extract_tracked_clis(cmd)
-    state, existed = _load_state(sid_key)
+    state, existed = _load_state(poll_sid_key)
     dirty = False
-    if state.get("poll_streak_tasks"):
-        state["poll_streak_tasks"] = {}
-        dirty = True
+    if not is_pure_sleep:
+        if state.get("poll_streak_tasks"):
+            state["poll_streak_tasks"] = {}
+            dirty = True
+        if state.get("read_poll_streak"):
+            state["read_poll_streak"] = {}
+            dirty = True
 
     if not clis:
         if dirty:
-            _save_state(sid_key, state)
+            _save_state(poll_sid_key, state)
         return None
 
     if _sync_transcript(transcript_path, state):
@@ -726,7 +910,7 @@ def _evaluate_deny(
             dirty = True
 
     if dirty:
-        _save_state(sid_key, state)
+        _save_state(poll_sid_key, state)
 
     for cli in clis:
         if is_cli_help_cmd(cmd, cli):
@@ -752,8 +936,11 @@ def evaluate_decision(
     now_ts = time.time() if now is None else now
     sid, cwd, transcript_path, tool_name, tool_args = _extract_envelope(payload, dialect)
     workspace_cwd = _extract_workspace_cwd(payload)
+    agent_id = str(payload.get("agent_id") or "")
 
-    deny_reason = _evaluate_deny(sid, cwd, workspace_cwd, transcript_path, tool_name, tool_args, now_ts)
+    deny_reason = _evaluate_deny(
+        sid, cwd, workspace_cwd, transcript_path, tool_name, tool_args, now_ts, agent_id=agent_id
+    )
     if deny_reason:
         return deny_reason, None
 
