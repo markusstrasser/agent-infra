@@ -55,13 +55,11 @@
     {
       "id": "invocation_discipline",
       "action": "block",
-      "description": "Wrong python/uv/modal/duckdb invocation surfaces",
+      "description": "Wrong python/uv/duckdb invocation surfaces",
       "hooks": [
         "pretool-uv-python-guard.py",
         "pretool-genomics-pythonpath-guard.py",
-        "pretool-bare-modal-guard.py",
         "pretool-duckdb-quote-guard.sh",
-        "pretool-noext-nongit-guard.sh",
         "pretool-timeout-modal-guard.sh",
         "pretool-monitor-pattern-guard.py"
       ]
@@ -98,15 +96,6 @@
         "pretool-dataset-probe-first.sh",
         "pretool-eval-preflight.sh",
         "pretool-modal-run-detach-nudge.sh"
-      ]
-    },
-    {
-      "id": "inject",
-      "action": "inject",
-      "description": "Environment injection \u2014 not approval gates",
-      "hooks": [
-        "pretool-git-noext-inject.sh",
-        "pretool-pyunbuffered-inject.sh"
       ]
     },
     {

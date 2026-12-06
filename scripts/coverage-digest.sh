@@ -35,7 +35,6 @@ HOOK_DESCRIPTIONS = {
     'pretool-companion-remind.sh': 'suggests companion skills for current task',
     'permission-auto-allow.sh': 'auto-allows pre-approved permission patterns',
     'pretool-modal-cost-guard.sh': 'blocks Modal GPU requests above cost threshold',
-    'prewrite-frontmatter-inject.sh': 'auto-injects frontmatter on new research files',
 }
 
 for path in sys.argv[1:]:

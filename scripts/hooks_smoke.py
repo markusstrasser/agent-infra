@@ -82,10 +82,7 @@ TOOL_INPUT_KEYS: dict[str, tuple[set[str], set[str]]] = {
 # Inputs that make each known mutator rewrite (positive control: a case that no
 # hook rewrites fails, so a mutator that silently stops firing is caught too).
 REWRITE_CASES: list[tuple[str, str, dict[str, Any]]] = [
-    ("git-noext", "Bash", {"command": "git diff HEAD", "description": "smoke"}),
-    ("pyunbuffered", "Bash", {"command": "uv run python3 x.py > x.log 2>&1", "run_in_background": True}),
     ("uv-python", "Bash", {"command": "python3 -c 'print(1)'", "timeout": 60000}),
-    ("bare-modal", "Bash", {"command": "modal app list"}),
     ("subagent-model", "Agent", {"description": "smoke", "prompt": "Reply OK.", "subagent_type": "general-purpose"}),
 ]
 
