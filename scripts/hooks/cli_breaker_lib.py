@@ -38,10 +38,38 @@ _USAGE_ERR_RE = re.compile(
 
 # Wrappers that precede the real executable in command position.
 _SIMPLE_WRAPPERS = frozenset({"!", "command", "exec", "export", "nohup", "hcloud-env"})
+_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until"})
 _CAFFEINATE_VALUE_FLAGS = frozenset({"-t", "-w"})
 _TIMEOUT_VALUE_FLAGS = frozenset({"-s", "--signal", "-k", "--kill-after"})
 _UV_VALUE_FLAGS = frozenset(
-    {"--project", "--directory", "--python", "-p", "--with", "--with-editable", "--env-file", "-C"}
+    {
+        "--project",
+        "--directory",
+        "--python",
+        "-p",
+        "--python-platform",
+        "-w",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--extra",
+        "--no-extra",
+        "--group",
+        "--no-group",
+        "--only-group",
+        "--package",
+        "--env-file",
+        "--index",
+        "--default-index",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "-C",
+        "--config-setting",
+        "--exclude-newer",
+    }
 )
 _PY_VALUE_FLAGS = frozenset({"-W", "-X"})
 _GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
@@ -73,11 +101,15 @@ def resolve_project_slug(cwd: str) -> str:
     if not cwd:
         return "default"
     try:
-        cur = Path(cwd).resolve()
+        orig = Path(cwd).expanduser()
+        cur = orig
+        while not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        cur = cur.resolve()
     except OSError:
         return "default"
     if not cur.exists():
-        return slug(cur.name) if cur.name else "default"
+        return slug(orig.name) if orig.name else "default"
     if cur.is_file():
         cur = cur.parent
 
@@ -102,7 +134,7 @@ def resolve_project_slug(cwd: str) -> str:
             except (OSError, IndexError):
                 pass
             return slug(cand.name)
-    return slug(cur.name)
+    return slug(orig.name) if orig.name else slug(cur.name)
 
 
 def resolve_git_head_sha(cwd: str) -> str | None:
@@ -110,7 +142,10 @@ def resolve_git_head_sha(cwd: str) -> str | None:
     if not cwd:
         return None
     try:
-        cur = Path(cwd).expanduser().resolve()
+        cur = Path(cwd).expanduser()
+        while not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        cur = cur.resolve()
     except OSError:
         return None
     if not cur.exists():
@@ -187,15 +222,24 @@ def resolve_git_head_sha(cwd: str) -> str | None:
     return None
 
 
+def _has_heredoc_closer(lines: list[str], start_idx: int, delim: str, strip_tabs: bool) -> bool:
+    """True if a closing delimiter line exists later in `lines` (prevents phantom heredoc swallowing)."""
+    for future in lines[start_idx:]:
+        cand = future.lstrip("\t") if strip_tabs else future
+        if cand == delim:
+            return True
+    return False
+
+
 def _preprocess_shell_cmd(cmd: str) -> str:
-    """Strip heredoc bodies, join unquoted backslash-newline continuations, and strip shell comments."""
+    """Strip real heredoc bodies, join unquoted backslash-newline continuations, and strip shell comments."""
     lines = cmd.splitlines()
     out_parts: list[str] = []
     pending_heredocs: list[tuple[str, bool]] = []
     in_sq = False
     in_dq = False
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         if pending_heredocs:
             delim, strip_tabs = pending_heredocs[0]
             candidate = line.lstrip("\t") if strip_tabs else line
@@ -207,6 +251,7 @@ def _preprocess_shell_cmd(cmd: str) -> str:
         i = 0
         n = len(line)
         continued = False
+        arith_depth = 0
         while i < n:
             ch = line[i]
             if in_sq:
@@ -240,17 +285,38 @@ def _preprocess_shell_cmd(cmd: str) -> str:
                 buf.append(ch)
                 i += 1
                 continue
-            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            if ch == "$" and i + 2 < n and line[i + 1] == "(" and line[i + 2] == "(":
+                arith_depth += 1
+                buf.append("$((")
+                i += 3
+                continue
+            if arith_depth > 0 and ch == ")" and i + 1 < n and line[i + 1] == ")":
+                arith_depth -= 1
+                buf.append("))")
+                i += 2
+                continue
+            if ch == "#" and arith_depth == 0 and (i == 0 or line[i - 1] in " \t;&|()"):
                 break
-            if ch == "<" and i + 1 < n and line[i + 1] == "<" and not (i + 2 < n and line[i + 2] == "<"):
-                m = _HEREDOC_OP_RE.match(line, i)
-                if m:
-                    delim = m.group(2) or m.group(3) or m.group(4) or ""
-                    if delim:
-                        pending_heredocs.append((delim, m.group(1) == "-"))
-                    buf.append(m.group(0))
-                    i = m.end()
+            if ch == "<" and i + 1 < n and line[i + 1] == "<":
+                # Consume any `<<<` herestring (or >=3 `<`) whole so `<` #2+#3 never trigger a phantom heredoc.
+                if i + 2 < n and line[i + 2] == "<":
+                    while i < n and line[i] == "<":
+                        buf.append("<")
+                        i += 1
                     continue
+                if arith_depth == 0:
+                    m = _HEREDOC_OP_RE.match(line, i)
+                    if m:
+                        delim = m.group(2) or m.group(3) or m.group(4) or ""
+                        strip_tabs = m.group(1) == "-"
+                        if delim and _has_heredoc_closer(lines, line_idx + 1, delim, strip_tabs):
+                            pending_heredocs.append((delim, strip_tabs))
+                        buf.append(m.group(0))
+                        i = m.end()
+                        continue
+                buf.append("<<")
+                i += 2
+                continue
             buf.append(ch)
             i += 1
 
@@ -338,7 +404,7 @@ def _unwrap_prefixes(tokens: list[str]) -> int:
             i += 1
             continue
         base = os.path.basename(tok)
-        if base in _SIMPLE_WRAPPERS:
+        if base in _SIMPLE_WRAPPERS or tok in _CONTROL_KEYWORDS:
             i += 1
             continue
         if base == "env":

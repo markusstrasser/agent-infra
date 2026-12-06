@@ -75,6 +75,8 @@ MAX_RECEIPT_CANDIDATES = 20
 MAX_EVIDENCE_ENTRIES = 8
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_EVIDENCE_BYTES = 32 * 1024 * 1024
+MAX_FRONTIER_REFS = 64
+MAX_FORMATTED_ERRORS = 12
 MAX_MANIFEST_PATTERNS = 32
 MAX_PATTERN_LEN = 256
 MAX_SNIPPET_CHARS = 65_536
@@ -461,7 +463,7 @@ def _find_repo_root(path_str: str) -> Path | None:
         return None
     try:
         cur = Path(path_str).expanduser()
-        if not cur.exists():
+        while not cur.exists() and cur != cur.parent:
             cur = cur.parent
         cur = cur.resolve()
     except OSError:
@@ -923,6 +925,8 @@ def validate_receipt(
     refs = data.get("frontier_refs")
     if not isinstance(refs, list) or not refs:
         errors.append("frontier_refs must be a non-empty list of verified arXiv/memo refs")
+    elif len(refs) > MAX_FRONTIER_REFS:
+        errors.append(f"frontier_refs has {len(refs)} entries (limit {MAX_FRONTIER_REFS})")
     else:
         for idx, item in enumerate(refs):
             _validate_frontier_ref(item, idx, base_dir=base_dir, receipt_path=receipt_path, errors=errors)
@@ -1412,10 +1416,14 @@ def _format_deny(
     )
     sections: list[str] = []
     if tool_problems:
-        sections.append("Required canonical tools stale/unused: " + "; ".join(tool_problems))
+        shown_tools = tool_problems[:MAX_FORMATTED_ERRORS]
+        suffix = f" (+{len(tool_problems) - MAX_FORMATTED_ERRORS} more)" if len(tool_problems) > MAX_FORMATTED_ERRORS else ""
+        sections.append("Required canonical tools stale/unused: " + "; ".join(shown_tools) + suffix)
     if receipt_problems:
         where = f"({receipt_path})" if receipt_path is not None else f"(expected {example_path})"
-        sections.append(f"Receipt {where}: " + "; ".join(receipt_problems))
+        shown_rcpt = receipt_problems[:MAX_FORMATTED_ERRORS]
+        suffix = f" (+{len(receipt_problems) - MAX_FORMATTED_ERRORS} more)" if len(receipt_problems) > MAX_FORMATTED_ERRORS else ""
+        sections.append(f"Receipt {where}: " + "; ".join(shown_rcpt) + suffix)
     detail = " | ".join(sections)
     return (
         f"BLOCKED: Pre-spend ML diagnostic gate for `modal run {func_ref}` — {detail}.\n"

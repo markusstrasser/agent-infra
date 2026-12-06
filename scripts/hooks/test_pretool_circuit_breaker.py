@@ -668,10 +668,11 @@ def test_stop_exempts_clear_stop_coord_tools_and_project_writer(monkeypatch, tmp
     assert call("work2222-aaaa", "swarm_wait", {"since": 10}) is None
     assert call("work2222-aaaa", "send_message", {"text": "halted"}) is None
 
-    # Clean single-segment --clear-stop command is allowed; chained bypass is still blocked!
+    # Clean single-segment --clear-stop command is allowed; chained / herestring-newline bypasses are still blocked!
     clear_cmd = "python3 ~/Projects/agent-infra/scripts/hooks/session-state-refresh.py --clear-stop arena"
     assert call("work2222-aaaa", "run_command", {"CommandLine": clear_cmd}) is None
     assert call("work2222-aaaa", "run_command", {"CommandLine": f"{clear_cmd} && echo pwned"}) is not None
+    assert call("work2222-aaaa", "run_command", {"CommandLine": f"{clear_cmd} <<<x\nrm -rf important"}) is not None
 
     # Writer session (`coord111`) is NOT self-deadlocked by its own project-level STOP file.
     assert call("coord111-zzzz", "run_command", {"CommandLine": "git status"}) is None
@@ -968,6 +969,15 @@ def test_ml_spend_gate_v2_crypto_evidence_parallel_receipts_and_bypasses(monkeyp
         f"(cd {repo} && modal run bots/modal_ppo.py --max-dollars 6.0)",
         f"{{ cd {repo}; modal run bots/modal_ppo.py --max-dollars 6.0; }}",
         "bash -c 'modal run bots/modal_ppo.py --max-dollars 6.0'",
+        # R2 B1: arithmetic bit-shift `<<` and `<<<` herestrings MUST NOT swallow subsequent lines!
+        "MB=$((1<<20))\nmodal run bots/modal_ppo.py --run-id e22-a",
+        "grep x <<<foo\nmodal run bots/modal_ppo.py --run-id e22-a",
+        # R2 B2: one-line shell control structures (`for ...; do`, `if ...; then`) MUST BE DENIED!
+        "for s in 1 2; do modal run bots/modal_ppo.py --run-id e22-$s; done",
+        "if true; then modal run bots/modal_ppo.py --run-id e22-a; fi",
+        # R2 NIT: uv run value flags (-w, --extra, --group, --package) unwrap cleanly!
+        "uv run -w modal python -m modal run bots/modal_ppo.py --max-dollars 6.0",
+        "uv run --extra gpu --group ml python -m modal run bots/modal_ppo.py --max-dollars 6.0",
     ):
         assert run_agy(wrapped_cmd) is not None, f"expected DENY on wrapped/multi-line launch: {wrapped_cmd!r}"
 
@@ -1091,6 +1101,7 @@ def test_ml_spend_gate_v2_crypto_evidence_parallel_receipts_and_bypasses(monkeyp
         ({"prereg": {"hypothesis": "Real hypothesis here", "min_delta": "", "kill_threshold": "<2pp"}}, "prereg.min_delta"),
         ({"prereg": {"hypothesis": "Real hypothesis here", "min_delta": "+5pp", "kill_threshold": None}}, "prereg.kill_threshold"),
         ({"frontier_refs": []}, "frontier_refs"),
+        ({"frontier_refs": ["arXiv:2510.13786"] * 65}, "limit 64"),
         ({"frontier_refs": ["none"]}, "frontier_refs[0]"),
         ({"frontier_refs": [str(tmp_path / "missing-memo.md")]}, "does not exist"),
         ({"eval_roots_valid": False}, "eval_roots_valid"),
@@ -1220,6 +1231,21 @@ def test_ml_spend_gate_head_sha_worktree_and_brain_scratch_cwd(monkeypatch, tmp_
         now=now_ts,
     )
     assert deny_wt is not None and "does not match repo HEAD" in deny_wt
+
+    # R2 NIT: `mkdir -p runs/new && cd runs/new && modal run ...` (non-existent subdir) STILL resolves HEAD SHA!
+    deny_new_dir = mod.evaluate(
+        {
+            "conversationId": "h1",
+            "cwd": str(main_repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "mkdir -p runs/new/deep && cd runs/new/deep && modal run bots/modal_ppo.py --run-id cfg_head --max-dollars 2.0"},
+            },
+        },
+        dialect="agy",
+        now=now_ts,
+    )
+    assert deny_new_dir is not None and "does not match repo HEAD" in deny_new_dir
 
     # Matching HEAD short SHA ALLOWS in both main repo and linked worktree
     bad_sha_receipt.unlink()

@@ -19,7 +19,7 @@ Five deterministic circuit breakers / detectors (Fable A9 & #105 remediation):
      (<48h) SHA-256-verified `ml-diag-receipt/2` JSON receipt keyed by `(git_sha, config_hash)`
      (`~/.cache/<project>/diag-receipt-<sha>-<cfg>.json` or repo-local) with verified
      `evidence.{diagnose_report,eval_report}` digests, `prereg`, `frontier_refs`, and finite
-     non-null metrics. Unconditional; fails open on corrupt JSON.
+     non-null metrics. Unconditional; corrupt, non-dict, oversized, or deeply-nested receipts are denied.
   3. Canonical-Tool Neglect & Scratch-Bypass Detector (`ml_diag_gate.py`): when a repo declares
      `tools/canonical_tools.json` or `.claude/canonical-tools.json`, warns (advisory-only, never
      deadlocks) on `write_file`/`edit_file` to `scratch/*.py` or inline `python -c` / heredoc
