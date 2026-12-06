@@ -167,3 +167,34 @@ def test_empty_triggers_returns_empty_dict():
 def test_rows_missing_hook_are_skipped_not_crashed():
     rows = [{"action": "block", "ts": "10:00:00"}]  # no "hook" key at all
     assert classify_outcomes(rows) == {}
+
+
+def test_decay_report_classifies_pure_rewrite_hooks_as_rewrite_not_decayed(monkeypatch, capsys):
+    """Silent auto-rewriters (e.g. git-noext-inject) rise with traffic; decay_report must
+    label them [REWRITE] rather than [DECAYED], while still flagging rising warn/block hooks."""
+    spec = importlib.util.spec_from_file_location(
+        "hook_outcome_correlator", SCRIPTS / "hook-outcome-correlator.py"
+    )
+    correlator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(correlator)
+
+    # 3 consecutive ISO weeks with rising traffic for both hooks
+    fake_rows = []
+    for ts, n in [("2026-11-16T10:00:00Z", 10), ("2026-11-23T10:00:00Z", 20), ("2026-11-30T10:00:00Z", 40)]:
+        for _ in range(n):
+            fake_rows.append({"hook": "git-noext-inject", "action": "rewrite", "ts": ts})
+            fake_rows.append({"hook": "noisy-block-hook", "action": "block", "ts": ts})
+
+    monkeypatch.setattr(correlator, "load_jsonl", lambda *a, **k: fake_rows)
+    monkeypatch.setattr(
+        correlator,
+        "derive_hook_deploy_dates",
+        lambda names: {name: "2026-11-01" for name in names},
+    )
+    correlator.decay_report(60)
+    out = capsys.readouterr().out
+    lines = {line.split()[0]: line for line in out.splitlines() if line.strip() and not line.startswith(" " * 0 + "=")}
+    assert "[REWRITE]" in lines["git-noext-inject"], out
+    assert "[DECAYED]" not in lines["git-noext-inject"], out
+    assert "[DECAYED]" in lines["noisy-block-hook"], out
+    assert "spinning" not in correlator.derive_hook_deploy_dates(set())

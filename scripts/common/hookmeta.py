@@ -18,7 +18,6 @@ HOOK_DEPLOY_OVERRIDES: dict[str, str] = {
     "search-burst": "2026-03-01",
     "subagent-gate": "2026-03-01",
     "source-check": "2026-03-02",
-    "spinning": "2026-03-08",
 }
 
 

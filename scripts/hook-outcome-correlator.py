@@ -145,8 +145,10 @@ def decay_report(days: int):
         print(f"No triggers in last {days} days.")
         return
 
-    # Bucket triggers by hook × ISO week
+    # Bucket triggers by hook × ISO week and track action mix so pure auto-rewrites
+    # (e.g., git-noext-inject) aren't misclassified as behavioral [DECAYED].
     hook_week_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    hook_action_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     all_weeks: set[str] = set()
     for t in triggers:
         hook = t.get("hook", "?")
@@ -160,6 +162,7 @@ def decay_report(days: int):
         y, w, _ = d.isocalendar()
         key = f"{y}-W{w:02d}"
         hook_week_counts[hook][key] += 1
+        hook_action_counts[hook][str(t.get("action", "")).lower()] += 1
         all_weeks.add(key)
 
     weeks_sorted = sorted(all_weeks)
@@ -212,8 +215,13 @@ def decay_report(days: int):
         slope = num / den
 
         # Classification: does the hook still produce signal?
+        actions = hook_action_counts.get(hook_name, {})
+        total_actions = sum(actions.values())
+        rewrite_frac = (actions.get("rewrite", 0) / total_actions) if total_actions else 0.0
         if peak == 0:
             label = "[SILENT]"
+        elif rewrite_frac >= 0.9:
+            label = "[REWRITE]"   # silent auto-rewriter — volume tracks traffic, not decay
         elif latest >= 0.8 * peak and slope >= 0:
             label = "[DECAYED]"   # drifted back to near-peak
         elif abs(slope) < 0.1 * max(my, 1) and latest < peak:
@@ -233,6 +241,7 @@ def decay_report(days: int):
     print("  [PLATEAU]  = flat below peak — hook taught what it can; fires now are noise or necessary friction.")
     print("  [DECAYED]  = drifted back near peak — hook no longer changes behavior (pesticide paradox).")
     print("  [RISING]   = getting worse over time — investigate.")
+    print("  [REWRITE]  = silent auto-rewrite hook — volume tracks traffic, not behavioral decay.")
     print("  [SILENT]   = no triggers in window — candidate for retirement.")
     print()
 
