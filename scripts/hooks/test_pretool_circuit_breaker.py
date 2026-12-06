@@ -972,9 +972,11 @@ def test_ml_spend_gate_v2_crypto_evidence_parallel_receipts_and_bypasses(monkeyp
         # R2 B1: arithmetic bit-shift `<<` and `<<<` herestrings MUST NOT swallow subsequent lines!
         "MB=$((1<<20))\nmodal run bots/modal_ppo.py --run-id e22-a",
         "grep x <<<foo\nmodal run bots/modal_ppo.py --run-id e22-a",
-        # R2 B2: one-line shell control structures (`for ...; do`, `if ...; then`) MUST BE DENIED!
+        # R2 B2: one-line shell control structures (`for ...; do`, `if ...; then`, `do { ...; }`) MUST BE DENIED!
         "for s in 1 2; do modal run bots/modal_ppo.py --run-id e22-$s; done",
+        "for s in 1 2; do { modal run bots/modal_ppo.py --run-id e22-$s; }; done",
         "if true; then modal run bots/modal_ppo.py --run-id e22-a; fi",
+        "if true; then { modal run bots/modal_ppo.py --run-id e22-a; }; fi",
         # R2 NIT: uv run value flags (-w, --extra, --group, --package) unwrap cleanly!
         "uv run -w modal python -m modal run bots/modal_ppo.py --max-dollars 6.0",
         "uv run --extra gpu --group ml python -m modal run bots/modal_ppo.py --max-dollars 6.0",
@@ -1814,3 +1816,109 @@ def test_ml_spend_gate_and_neglect_cli_subprocess_both_dialects_and_malformed_st
         assert p_bad.returncode == 0
         if dialect == "agy":
             assert json.loads(p_bad.stdout) == {"decision": "allow"}
+
+
+def test_lldb_hard_block_and_bare_arena_cargo_advisory(monkeypatch, tmp_path: Path):
+    """Positive/negative controls for #154 prose->code cuts: lldb hard-block & bare arena cargo advisory."""
+    _setup_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "telemetry"))
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
+    mod = _load_mod(HOOK, "pretool_cb_lldb_cargo")
+
+    arena_repo = tmp_path / "arena"
+    arena_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=arena_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=arena_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=arena_repo, check=True)
+    (arena_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=arena_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=arena_repo, check=True)
+    wt = tmp_path / "swarm-arena-lane-1"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-cargo", str(wt)], cwd=arena_repo, check=True)
+
+    other_repo = tmp_path / "other-rust"
+    (other_repo / ".git").mkdir(parents=True)
+
+    def eval_cmd(cmd: str, cwd: Path, dialect: str = "agy") -> tuple[str | None, str | None]:
+        if dialect == "agy":
+            payload = {"conversationId": "lc1", "cwd": str(cwd), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+        else:
+            payload = {"session_id": "lc1", "cwd": str(cwd), "tool_name": "Bash", "tool_input": {"command": cmd}}
+        return mod.evaluate_decision(payload, dialect=dialect)
+
+    # 1. lldb positive controls (hard-deny across wrappers, control structures, and both dialects)
+    for bad_cmd in (
+        "lldb target/debug/arena-client",
+        "xcrun lldb -p 12345",
+        "timeout 30 lldb ./bin",
+        "for i in 1; do { lldb ./bin; }; done",
+        "cd /tmp && /usr/bin/lldb --batch ./bin",
+    ):
+        deny, adv = eval_cmd(bad_cmd, other_repo)
+        assert deny is not None and "DiagnosticReports" in deny and "lldb" in deny, f"expected lldb deny: {bad_cmd!r}"
+        assert adv is None
+
+    # lldb negative controls: quoted prose, rg, git commit, heredoc body, comment MUST ALLOW
+    for safe_cmd in (
+        "rg lldb AGENTS.md",
+        "git commit -m 'never run lldb on macOS'",
+        "cat > notes.md <<'EOF'\nlldb ./bin\nEOF\n",
+        "echo hi # lldb ./bin\ngit status",
+    ):
+        assert eval_cmd(safe_cmd, arena_repo) == (None, None), f"false deny on {safe_cmd!r}"
+
+    # 2. Bare cargo in arena: advisory warn (NEVER blocks!), works in main repo, worktree, and `cd <arena>`
+    for subcmd, cmd, cwd in (
+        ("nextest", "cargo nextest run -p arena-core", arena_repo),
+        ("test", "cargo test -p arena-core", wt),
+        ("clippy", f"cd {arena_repo} && cargo clippy --workspace --all-targets", tmp_path),
+        ("build", "RUSTFLAGS=-Dwarnings cargo +nightly build --release", arena_repo),
+    ):
+        deny, adv = eval_cmd(cmd, cwd)
+        assert deny is None, f"bare cargo must warn, not block: {cmd!r}"
+        assert adv is not None and "LANE-CARGO ADVISORY:" in adv and f"cargo {subcmd}" in adv and "tools/lane-cargo" in adv
+
+    # Bare cargo negative controls: tools/lane-cargo, non-target cargo subcommands, --help, non-arena repo, prose
+    for silent_cmd, cwd in (
+        ("tools/lane-cargo nextest run -p arena-core", arena_repo),
+        ("lane-cargo clippy --workspace -- -D warnings", wt),
+        ("cargo fmt --check", arena_repo),
+        ("cargo tree -p arena-server", arena_repo),
+        ("cargo test --help", arena_repo),
+        ("cargo nextest run", other_repo),
+        ("cargo clippy --workspace", other_repo),
+        ("rg 'cargo build' docs/", arena_repo),
+        ("cat <<'EOF'\ncargo test\nEOF\n", arena_repo),
+    ):
+        assert eval_cmd(silent_cmd, cwd) == (None, None), f"unexpected advisory on {silent_cmd!r}"
+
+    # Subprocess verification on /usr/bin/python3 (3.9.6): lldb -> exit 2 (claude); bare cargo -> exit 0 + additionalContext
+    env = os.environ.copy()
+    env["AGENT_STOP_DIR"] = str(tmp_path / "STOP")
+    env["PRETOOL_BREAKER_STATE_DIR"] = str(tmp_path / "breaker-state")
+    env["TRANSCRIPT_TELEMETRY_DIR"] = str(tmp_path / "telemetry")
+    py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+
+    p_lldb = subprocess.run(
+        [py_bin, str(HOOK), "--dialect", "claude"],
+        input=json.dumps({"session_id": "s_lldb", "cwd": str(arena_repo), "tool_name": "Bash", "tool_input": {"command": "lldb ./bin"}}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_lldb.returncode == 2
+    assert "DiagnosticReports" in p_lldb.stderr
+
+    p_cargo = subprocess.run(
+        [py_bin, str(HOOK), "--dialect", "claude"],
+        input=json.dumps({"session_id": "s_cargo", "cwd": str(wt), "tool_name": "Bash", "tool_input": {"command": "cargo clippy --workspace"}}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_cargo.returncode == 0
+    out_cargo = json.loads(p_cargo.stdout)
+    assert out_cargo["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert "LANE-CARGO ADVISORY:" in out_cargo["hookSpecificOutput"]["additionalContext"]

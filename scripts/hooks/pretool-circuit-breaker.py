@@ -66,12 +66,14 @@ if str(_HOOK_DIR) not in sys.path:
 from cli_breaker_lib import (
     CLI_HELP_HINTS,
     TRACKED_CLIS,
+    detect_bare_arena_cargo,
     extract_tracked_cli,
     extract_tracked_clis,
     is_benign_git_predicate,
     is_clear_stop_only_cmd,
     is_cli_help_cmd,
     is_cli_usage_error,
+    is_lldb_cmd,
     resolve_project_slug,
     slug,
     unquote_json_str,
@@ -551,9 +553,12 @@ def _telemetry_dir() -> Path:
     return Path(os.environ.get("TRANSCRIPT_TELEMETRY_DIR", "/tmp/transcript-telemetry"))
 
 
+_ALLOWED_AGY_ADVISORY_PREFIXES = ("TOOL-NEGLECT ALARM:", "LANE-CARGO ADVISORY:")
+
+
 def _queue_agy_advisory(sid: str, message: str, now_ts: float) -> None:
-    """Append a one-shot TOOL-NEGLECT PreInvocation advisory for transcript-telemetry-alarm.py (agy)."""
-    if not sid or not message or not message.startswith("TOOL-NEGLECT ALARM:"):
+    """Append a one-shot PreInvocation advisory for transcript-telemetry-alarm.py (agy)."""
+    if not sid or not message or not message.startswith(_ALLOWED_AGY_ADVISORY_PREFIXES):
         return
     safe = re.sub(r"[^a-zA-Z0-9_-]", "", sid[:8])[:32]
     if not safe:
@@ -664,6 +669,15 @@ def _evaluate_deny(
     stop_reason = check_stop_file(sid, cwd, tool_name=tool_name, tool_args=tool_args)
     if stop_reason:
         return stop_reason
+
+    # 1b. Hard-block `lldb` (unconditional — Developer Mode off hangs every x86_64 process on macOS).
+    if tool_name in ("run_command", "Bash"):
+        raw_cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if "lldb" in raw_cmd.lower() and is_lldb_cmd(raw_cmd):
+            return (
+                "BLOCKED: `lldb` triggers a macOS password dialog that hangs all x86_64 processes — "
+                "read crash backtraces from newest ~/Library/Logs/DiagnosticReports/<binary>-*.ips instead."
+            )
 
     # 2. Artifact-keyed Pre-Spend ML Diagnostic Gate (unconditional; never disabled by telemetry-alarm-off).
     if tool_name in ("run_command", "Bash"):
@@ -952,6 +966,18 @@ def evaluate_decision(
         )
         if advisory:
             return None, advisory
+
+    if tool_name in ("run_command", "Bash"):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if "cargo" in cmd.lower():
+            bare_sub = detect_bare_arena_cargo(cmd, cwd=cwd, workspace_cwd=workspace_cwd)
+            if bare_sub:
+                msg = (
+                    f"LANE-CARGO ADVISORY: Bare `cargo {bare_sub}` in `arena` — "
+                    f"use `tools/lane-cargo {bare_sub} ...` instead so Cargo lock slots and "
+                    "remote builder routing stay safe across parallel lanes."
+                )
+                return None, msg
 
     return None, None
 

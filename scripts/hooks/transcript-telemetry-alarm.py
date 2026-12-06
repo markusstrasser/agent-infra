@@ -624,7 +624,7 @@ def _pop_pending_advisory(sid8: str, now_ts: float) -> str | None:
         if not isinstance(raw, dict):
             continue
         msg = str(raw.get("message") or "").strip()[:1200]
-        if not msg.startswith("TOOL-NEGLECT ALARM:"):
+        if not msg.startswith(("TOOL-NEGLECT ALARM:", "LANE-CARGO ADVISORY:")):
             continue
         try:
             ts = float(raw.get("ts") or 0.0)

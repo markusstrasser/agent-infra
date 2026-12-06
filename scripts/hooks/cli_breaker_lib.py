@@ -38,9 +38,13 @@ _USAGE_ERR_RE = re.compile(
 
 # Wrappers that precede the real executable in command position.
 _SIMPLE_WRAPPERS = frozenset({"!", "command", "exec", "export", "nohup", "hcloud-env"})
-_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until"})
+_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "{"})
 _CAFFEINATE_VALUE_FLAGS = frozenset({"-t", "-w"})
 _TIMEOUT_VALUE_FLAGS = frozenset({"-s", "--signal", "-k", "--kill-after"})
+_XCRUN_VALUE_FLAGS = frozenset({"--sdk", "-sdk", "--toolchain", "-toolchain"})
+_CARGO_GLOBAL_VALUE_FLAGS = frozenset({"--color", "--config", "-C", "--manifest-path", "-Z", "--target-dir"})
+_ARENA_BARE_CARGO_SUBCMDS = frozenset({"nextest", "test", "clippy", "build"})
+_LLDB_BINS = frozenset({"lldb", "lldb-dap", "lldb-server"})
 _UV_VALUE_FLAGS = frozenset(
     {
         "--project",
@@ -69,6 +73,11 @@ _UV_VALUE_FLAGS = frozenset(
         "-C",
         "--config-setting",
         "--exclude-newer",
+        "--prerelease",
+        "--resolution",
+        "-P",
+        "--upgrade-package",
+        "--upgrade-group",
     }
 )
 _PY_VALUE_FLAGS = frozenset({"-W", "-X"})
@@ -106,7 +115,7 @@ def resolve_project_slug(cwd: str) -> str:
         while not cur.exists() and cur != cur.parent:
             cur = cur.parent
         cur = cur.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return "default"
     if not cur.exists():
         return slug(orig.name) if orig.name else "default"
@@ -146,7 +155,7 @@ def resolve_git_head_sha(cwd: str) -> str | None:
         while not cur.exists() and cur != cur.parent:
             cur = cur.parent
         cur = cur.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
     if not cur.exists():
         return None
@@ -449,6 +458,14 @@ def _unwrap_prefixes(tokens: list[str]) -> int:
                 else:
                     i += 1
             continue
+        if base == "xcrun":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in _XCRUN_VALUE_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            continue
         if base == "bgrun":
             j = i + 1
             found_sep = False
@@ -659,3 +676,78 @@ def is_cli_usage_error(output: str) -> bool:
     if not output:
         return False
     return bool(_USAGE_ERR_RE.search(output[:2000]))
+
+
+def is_lldb_cmd(cmd: str) -> bool:
+    """True when any command-position segment executes `lldb` (ignoring quotes/heredocs/comments)."""
+    if not cmd or "lldb" not in cmd.lower():
+        return False
+    for seg in _split_segments(cmd):
+        i = _unwrap_prefixes(seg)
+        if i < len(seg) and os.path.basename(seg[i]).lower() in _LLDB_BINS:
+            return True
+    return False
+
+
+def _apply_cd_simple(seg: list[str], cwd: str) -> str:
+    if not seg or seg[0] != "cd":
+        return cwd
+    idx = 1
+    while idx < len(seg) and seg[idx] in ("-L", "-P", "--"):
+        idx += 1
+    if idx >= len(seg):
+        return cwd
+    target = seg[idx]
+    if not target or target == "-" or any(ch in target for ch in ("$", "`", "*", "?")):
+        return cwd
+    try:
+        p = Path(target).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return cwd
+    if p.is_absolute():
+        return str(p)
+    return str((Path(cwd) / p).resolve()) if cwd else str(p)
+
+
+def detect_bare_arena_cargo(cmd: str, *, cwd: str = "", workspace_cwd: str = "") -> str | None:
+    """Return subcommand (`nextest`/`test`/`clippy`/`build`) if bare `cargo` runs in `arena`, else None."""
+    if not cmd or "cargo" not in cmd.lower():
+        return None
+    eff_cwd = cwd
+    for seg in _split_segments(cmd):
+        if seg and seg[0] == "cd":
+            eff_cwd = _apply_cd_simple(seg, eff_cwd)
+            continue
+        i = _unwrap_prefixes(seg)
+        if i >= len(seg):
+            continue
+        if os.path.basename(seg[i]) != "cargo":
+            continue
+        args = seg[i + 1 :]
+        if _args_request_help("cargo", args):
+            continue
+        j = 0
+        sub = ""
+        while j < len(args):
+            tok = args[j]
+            if tok.startswith("+"):
+                j += 1
+                continue
+            if tok.startswith("-"):
+                if "=" in tok:
+                    j += 1
+                elif tok in _CARGO_GLOBAL_VALUE_FLAGS and j + 1 < len(args):
+                    j += 2
+                else:
+                    j += 1
+                continue
+            sub = tok
+            break
+        if sub not in _ARENA_BARE_CARGO_SUBCMDS:
+            continue
+        proj = resolve_project_slug(eff_cwd) if eff_cwd else "default"
+        if proj != "arena" and workspace_cwd:
+            proj = resolve_project_slug(workspace_cwd)
+        if proj == "arena":
+            return sub
+    return None

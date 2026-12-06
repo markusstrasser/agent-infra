@@ -466,7 +466,7 @@ def _find_repo_root(path_str: str) -> Path | None:
         while not cur.exists() and cur != cur.parent:
             cur = cur.parent
         cur = cur.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
     if cur.is_file():
         cur = cur.parent
