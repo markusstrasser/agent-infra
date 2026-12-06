@@ -440,7 +440,7 @@ def transfer_report(triggers: list[dict], days: int, since: str | None = None) -
         hook = t.get("hook", "?")
         proj = t.get("project", "?")
         action = t.get("action", "?")
-        session = t.get("session_id", t.get("ts", "")[:16])
+        session = _session_key(t)
         matrix[hook][proj][action] += 1
         matrix[hook][proj]["total"] += 1
         project_session_counts[proj].add(session)

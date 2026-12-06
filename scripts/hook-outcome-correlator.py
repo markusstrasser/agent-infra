@@ -23,6 +23,10 @@ from common.paths import TRIGGERS_FILE, RECEIPTS_PATH as RECEIPTS_FILE
 from common.io import load_jsonl
 from common.hookmeta import derive_hook_deploy_dates  # noqa: F401 (shared; also used here)
 
+# Non-fire telemetry rows (precondition exposure denominators / passive logs) must not
+# inflate behavioral fire counts in effectiveness or decay reports.
+NON_FIRE_ACTIONS = frozenset({"exposure-clean", "log"})
+
 
 def effectiveness_report(days: int):
     """Before/after effectiveness analysis per hook deployment date.
@@ -46,9 +50,11 @@ def effectiveness_report(days: int):
         if ts:
             sessions_per_day[ts[:10]] += 1
 
-    # Group triggers by hook and day
+    # Group triggers by hook and day (skip non-fire exposure/log rows)
     hook_day_triggers: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for t in triggers:
+        if str(t.get("action", "")).lower() in NON_FIRE_ACTIONS:
+            continue
         hook = t.get("hook", "?")
         ts = t.get("ts", "")
         if ts:
@@ -151,6 +157,9 @@ def decay_report(days: int):
     hook_action_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     all_weeks: set[str] = set()
     for t in triggers:
+        action = str(t.get("action", "")).lower()
+        if action in NON_FIRE_ACTIONS:
+            continue
         hook = t.get("hook", "?")
         ts = t.get("ts", "")
         if not ts:
@@ -162,7 +171,7 @@ def decay_report(days: int):
         y, w, _ = d.isocalendar()
         key = f"{y}-W{w:02d}"
         hook_week_counts[hook][key] += 1
-        hook_action_counts[hook][str(t.get("action", "")).lower()] += 1
+        hook_action_counts[hook][action] += 1
         all_weeks.add(key)
 
     weeks_sorted = sorted(all_weeks)
@@ -369,15 +378,12 @@ def main():
             delta = avg_fired - avg_unfired
             cost_delta = f"{'+'if delta>=0 else ''}{delta:.2f}"
 
-        # Verdict
+        # Verdict (advisory 0-block hooks are NOT promoted to blocks automatically;
+        # see hook-roi.py for the retired backwards "PROMOTE?" rule).
         verdict = ""
         if blocks > 10 and fires > 0 and blocks / fires > 0.8:
             verdict = "DEMOTE?"
-        elif fires > 20 and blocks == 0:
-            verdict = "PROMOTE?"
-        elif fires > 0 and blocks > 0 and blocks / fires < 0.1:
-            verdict = "ok"
-        elif blocks > 0:
+        elif fires > 0 and blocks > 0:
             verdict = "ok"
         else:
             verdict = "-"
@@ -398,9 +404,6 @@ def main():
         if blocks > 10 and blocks / fires > 0.8:
             recs.append(f"    DEMOTE? {hook_name} — {blocks}/{fires} blocks "
                         f"({blocks/fires:.0%}). Review for false positives.")
-        elif fires > 20 and blocks == 0:
-            recs.append(f"    PROMOTE? {hook_name} — {fires} fires, 0 blocks. "
-                        f"Consider upgrading to block if the warn is effective.")
 
     if recs:
         for r in recs:

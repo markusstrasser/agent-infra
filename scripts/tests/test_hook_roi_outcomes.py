@@ -178,12 +178,14 @@ def test_decay_report_classifies_pure_rewrite_hooks_as_rewrite_not_decayed(monke
     correlator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(correlator)
 
-    # 3 consecutive ISO weeks with rising traffic for both hooks
+    # 3 consecutive ISO weeks with rising traffic for both hooks + rising exposure-clean non-fires
     fake_rows = []
     for ts, n in [("2026-11-16T10:00:00Z", 10), ("2026-11-23T10:00:00Z", 20), ("2026-11-30T10:00:00Z", 40)]:
         for _ in range(n):
             fake_rows.append({"hook": "git-noext-inject", "action": "rewrite", "ts": ts})
             fake_rows.append({"hook": "noisy-block-hook", "action": "block", "ts": ts})
+            fake_rows.append({"hook": "quiet-guard", "action": "exposure-clean", "ts": ts})
+            fake_rows.append({"hook": "passive-logger", "action": "log", "ts": ts})
 
     monkeypatch.setattr(correlator, "load_jsonl", lambda *a, **k: fake_rows)
     monkeypatch.setattr(
@@ -197,4 +199,20 @@ def test_decay_report_classifies_pure_rewrite_hooks_as_rewrite_not_decayed(monke
     assert "[REWRITE]" in lines["git-noext-inject"], out
     assert "[DECAYED]" not in lines["git-noext-inject"], out
     assert "[DECAYED]" in lines["noisy-block-hook"], out
+    assert "quiet-guard" not in lines, f"exposure-clean non-fires must be excluded: {out}"
+    assert "passive-logger" not in lines, f"log non-fires must be excluded: {out}"
     assert "spinning" not in correlator.derive_hook_deploy_dates(set())
+
+
+def test_transfer_report_counts_real_session_key_not_minutes(capsys):
+    """hook-trigger-log.sh emits 'session', not 'session_id'; transfer_report must group by
+    real session IDs rather than falling back to 1-minute ts buckets."""
+    # 21 distinct sessions all within the SAME minute -> must NOT be [UNDERPOWERED] (min=20)
+    rows = [
+        {"hook": "git-stash-guard", "action": "block", "project": "arena", "session": f"sess-{i}", "ts": "2026-12-05T10:00:01Z"}
+        for i in range(21)
+    ]
+    hook_roi.transfer_report(rows, days=7)
+    out = capsys.readouterr().out
+    assert "21 sess" in out, out
+    assert "[UNDERPOWERED]" not in out, out
