@@ -30,6 +30,7 @@ Fail-open everywhere (Constitution P10). Opt out per repo via `.claude/side-watc
 from __future__ import annotations
 
 import argparse
+import fcntl
 import importlib.util
 import json
 import os
@@ -47,6 +48,7 @@ MILESTONE_EVERY = 20
 MODE_COOLDOWN_S = 10 * 60.0
 INJECT_COOLDOWN_S = 30 * 60.0
 MAX_DAILY_INJECTIONS = 4
+MAX_DAILY_FALLBACK_RUNS = 12
 QUOTA_BACKOFF_DEFAULT_S = 2 * 3600.0
 DEFAULT_PROVIDER = "codex-cli"
 DEFAULT_MODEL = "gpt-6.2-sol"
@@ -173,6 +175,68 @@ def _daily_inject_count(state: dict[str, Any], now_ts: float) -> int:
     return int(state.get("inject_count_day") or 0)
 
 
+def _daily_fallback_run_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("AGY_SIDE_WATCH_MAX_DAILY_FALLBACK_RUNS", str(MAX_DAILY_FALLBACK_RUNS))))
+    except ValueError:
+        return MAX_DAILY_FALLBACK_RUNS
+
+
+def _fallback_budget_file() -> Path:
+    return _state_dir() / "_fallback-budget.json"
+
+
+def _daily_fallback_run_count(now_ts: float) -> int:
+    today = datetime.fromtimestamp(now_ts, UTC).strftime("%Y-%m-%d")
+    p = _fallback_budget_file()
+    if not p.is_file():
+        return 0
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("day") == today:
+            return int(raw.get("count") or 0)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _consume_fallback_run_slot(now_ts: float) -> tuple[bool, int]:
+    """Atomically reserve one global daily LLM run slot for fallback routes."""
+    cap = _daily_fallback_run_cap()
+    if cap <= 0:
+        return False, 0
+    today = datetime.fromtimestamp(now_ts, UTC).strftime("%Y-%m-%d")
+    d = _state_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        lock_path = d / "_fallback-budget.lock"
+        with lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                p = _fallback_budget_file()
+                count = 0
+                if p.is_file():
+                    try:
+                        raw = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict) and raw.get("day") == today:
+                            count = int(raw.get("count") or 0)
+                    except (OSError, ValueError):
+                        count = 0
+                if count >= cap:
+                    return False, count
+                new_count = count + 1
+                tmp = d / f".{p.name}.{os.getpid()}.tmp"
+                tmp.write_text(json.dumps({"day": today, "count": new_count}), encoding="utf-8")
+                os.replace(tmp, p)
+                return True, new_count
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        # Fail-closed on budget reservation failure for fallback route? Fail-open to local count check.
+        cur = _daily_fallback_run_count(now_ts)
+        return cur < cap, cur
+
+
 def _quota_file() -> Path:
     return _state_dir() / "_provider-quota.json"
 
@@ -233,8 +297,12 @@ def _mark_provider_quota_blocked(provider: str, stderr: str, now_ts: float) -> f
     return until
 
 
+def _primary_provider() -> str:
+    return os.environ.get("AGY_SIDE_WATCH_PROVIDER", DEFAULT_PROVIDER).strip() or DEFAULT_PROVIDER
+
+
 def _candidate_routes() -> list[tuple[str, str]]:
-    primary_provider = os.environ.get("AGY_SIDE_WATCH_PROVIDER", DEFAULT_PROVIDER).strip() or DEFAULT_PROVIDER
+    primary_provider = _primary_provider()
     primary_model = os.environ.get("AGY_SIDE_WATCH_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
     routes = [(primary_provider, primary_model)]
     fb_provider = os.environ.get("AGY_SIDE_WATCH_FALLBACK_PROVIDER", FALLBACK_PROVIDER).strip()
@@ -246,7 +314,16 @@ def _candidate_routes() -> list[tuple[str, str]]:
 
 def _available_routes(now_ts: float) -> list[tuple[str, str]]:
     quota = _load_quota_state()
-    return [(p, m) for p, m in _candidate_routes() if float(quota.get(p, 0.0)) <= now_ts]
+    primary = _primary_provider()
+    fb_allowed = _daily_fallback_run_count(now_ts) < _daily_fallback_run_cap()
+    out: list[tuple[str, str]] = []
+    for p, m in _candidate_routes():
+        if float(quota.get(p, 0.0)) > now_ts:
+            continue
+        if p != primary and not fb_allowed:
+            continue
+        out.append((p, m))
+    return out
 
 
 def _save_state(sid8: str, state: dict[str, Any]) -> None:
@@ -493,6 +570,13 @@ def run_worker(
 
     routes = _available_routes(now_ts)
     if not routes:
+        quota = _load_quota_state()
+        primary = _primary_provider()
+        has_unblocked_fallback = any(
+            p != primary and float(quota.get(p, 0.0)) <= now_ts for p, _ in _candidate_routes()
+        )
+        if has_unblocked_fallback and _daily_fallback_run_count(now_ts) >= _daily_fallback_run_cap():
+            return {"outcome": "fallback_daily_cap"}
         return {"outcome": "quota_blocked"}
 
     lock = _acquire_lock(sid8)
@@ -518,8 +602,28 @@ def run_worker(
             out_file = Path(tmpdir) / "out.txt"
             ctx_file.write_text(ctx, encoding="utf-8")
 
+            primary = _primary_provider()
             last_rec: dict[str, Any] = {"outcome": "quota_blocked"}
             for provider, model in routes:
+                if provider != primary:
+                    allowed, used = _consume_fallback_run_slot(now_ts)
+                    if not allowed:
+                        rec = {
+                            "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "session": sid8,
+                            "mode": mode,
+                            "trigger": trigger,
+                            "provider": provider,
+                            "model": model,
+                            "effort": effort,
+                            "elapsed_s": round(time.time() - t0, 2),
+                            "ctx_chars": len(ctx),
+                            "outcome": "fallback_daily_cap",
+                            "fallback_runs_day": used,
+                            "fallback_cap_day": _daily_fallback_run_cap(),
+                        }
+                        _append_log(sid8, rec)
+                        return rec
                 if out_file.exists():
                     out_file.unlink()
                 cmd = [

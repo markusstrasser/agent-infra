@@ -231,3 +231,60 @@ def test_worker_exit_6_backoff_failover_stderr_tail_and_daily_cap(monkeypatch, t
     res_other = mod.run_worker(sid8="fail0002", cwd=str(repo), transcript_path=str(tr), mode="deep", trigger="friction", now=now + 60)
     assert res_other["outcome"] == "injected"
     assert seen_providers == ["claude-cli"]
+
+
+def test_fallback_route_enforces_global_daily_run_cap_even_on_none_replies(monkeypatch, tmp_path: Path):
+    """Positive control: NONE replies on claude-cli fallback must still burn daily fallback run budget."""
+    monkeypatch.setenv("AGY_SIDE_WATCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("AGY_SIDE_WATCH_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("AGENT_INBOX_HOME", str(tmp_path / "inbox"))
+    monkeypatch.setenv("AGY_SIDE_WATCH_INJECT_COOLDOWN_S", "0")
+    monkeypatch.setenv("AGY_SIDE_WATCH_MAX_DAILY_FALLBACK_RUNS", "2")
+    mod = _load_mod()
+
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    tr = tmp_path / "transcript.jsonl"
+    _make_transcript(tr, 4)
+    now = 1_800_000_000.0
+    # Mark primary (codex-cli) quota-blocked so every call routes to claude-cli fallback.
+    mod._save_quota_state({"codex-cli": now + 7200.0})
+
+    calls: list[str] = []
+    real_run = mod.subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if "-o" not in cmd:
+            return real_run(cmd, **kwargs)
+        prov = cmd[cmd.index("-p") + 1]
+        calls.append(prov)
+        Path(cmd[cmd.index("-o") + 1]).write_text("NONE\n", encoding="utf-8")
+
+        class R0:
+            returncode = 0
+            stderr = ""
+
+        return R0()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    # First two NONE runs across distinct sessions consume the global fallback run cap (2/2).
+    r1 = mod.run_worker(sid8="fb000001", cwd=str(repo), transcript_path=str(tr), mode="fast", trigger="pushback", now=now)
+    r2 = mod.run_worker(sid8="fb000002", cwd=str(repo), transcript_path=str(tr), mode="fast", trigger="pushback", now=now + 60)
+    assert r1["outcome"] == "none"
+    assert r2["outcome"] == "none"
+    assert calls == ["claude-cli", "claude-cli"]
+
+    # Third fallback call on a third session MUST be blocked before invoking llmx.
+    r3 = mod.run_worker(sid8="fb000003", cwd=str(repo), transcript_path=str(tr), mode="fast", trigger="pushback", now=now + 120)
+    assert r3["outcome"] == "fallback_daily_cap"
+    assert calls == ["claude-cli", "claude-cli"]
+    assert mod._available_routes(now + 120) == []
+
+    # Next UTC day resets the fallback budget cleanly.
+    r_next_day = mod.run_worker(
+        sid8="fb000003", cwd=str(repo), transcript_path=str(tr), mode="fast", trigger="pushback", now=now + 86400
+    )
+    assert r_next_day["outcome"] == "none"
+    assert len(calls) == 3
+
