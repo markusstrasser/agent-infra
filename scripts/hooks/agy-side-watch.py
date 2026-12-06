@@ -46,7 +46,12 @@ from typing import Any
 MILESTONE_EVERY = 20
 MODE_COOLDOWN_S = 10 * 60.0
 INJECT_COOLDOWN_S = 30 * 60.0
+MAX_DAILY_INJECTIONS = 4
+QUOTA_BACKOFF_DEFAULT_S = 2 * 3600.0
+DEFAULT_PROVIDER = "codex-cli"
 DEFAULT_MODEL = "gpt-6.2-sol"
+FALLBACK_PROVIDER = "claude-cli"
+FALLBACK_MODEL = "claude-sonnet-5-5"
 DEFAULT_FAST_EFFORT = "low"
 DEFAULT_DEEP_EFFORT = "medium"
 FAST_CTX_MAX_CHARS = 16_000
@@ -138,6 +143,8 @@ def _load_state(sid8: str) -> dict[str, Any]:
         "last_fast_ts": 0.0,
         "last_deep_ts": 0.0,
         "last_inject_ts": 0.0,
+        "inject_day": "",
+        "inject_count_day": 0,
         "last_milestone_turn": 0,
         "last_pushback_sig": "",
     }
@@ -150,6 +157,96 @@ def _load_state(sid8: str) -> dict[str, Any]:
     except (OSError, ValueError):
         pass
     return base
+
+
+def _daily_inject_cap() -> int:
+    try:
+        return max(1, int(os.environ.get("AGY_SIDE_WATCH_MAX_DAILY_INJECTIONS", str(MAX_DAILY_INJECTIONS))))
+    except ValueError:
+        return MAX_DAILY_INJECTIONS
+
+
+def _daily_inject_count(state: dict[str, Any], now_ts: float) -> int:
+    today = datetime.fromtimestamp(now_ts, UTC).strftime("%Y-%m-%d")
+    if state.get("inject_day") != today:
+        return 0
+    return int(state.get("inject_count_day") or 0)
+
+
+def _quota_file() -> Path:
+    return _state_dir() / "_provider-quota.json"
+
+
+def _load_quota_state() -> dict[str, float]:
+    p = _quota_file()
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_quota_state(data: dict[str, float]) -> None:
+    d = _state_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        p = _quota_file()
+        tmp = d / f".{p.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+_RESET_DATE_RE = re.compile(
+    r"(?:try again at|resets?(?: at)?)\s+([A-Z][a-z]{2}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
+    re.IGNORECASE,
+)
+
+
+def _parse_quota_reset_ts(stderr: str, now_ts: float) -> float:
+    m = _RESET_DATE_RE.search(stderr or "")
+    if m:
+        cleaned = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", m.group(1), flags=re.IGNORECASE).replace(",", "")
+        for fmt in ("%b %d %Y %I:%M %p", "%b %d %Y %I:%M%p"):
+            try:
+                # Local wall time without tz -> treat conservatively as local naive datetime
+                dt = datetime.strptime(cleaned.strip(), fmt).astimezone()
+                ts = dt.timestamp()
+                if ts > now_ts:
+                    return min(ts, now_ts + 7 * 86400)
+            except ValueError:
+                continue
+    backoff = float(os.environ.get("AGY_SIDE_WATCH_QUOTA_BACKOFF_S", str(QUOTA_BACKOFF_DEFAULT_S)))
+    return now_ts + max(300.0, backoff)
+
+
+def _mark_provider_quota_blocked(provider: str, stderr: str, now_ts: float) -> float:
+    until = _parse_quota_reset_ts(stderr, now_ts)
+    data = _load_quota_state()
+    data[provider] = max(float(data.get(provider, 0.0)), until)
+    _save_quota_state(data)
+    return until
+
+
+def _candidate_routes() -> list[tuple[str, str]]:
+    primary_provider = os.environ.get("AGY_SIDE_WATCH_PROVIDER", DEFAULT_PROVIDER).strip() or DEFAULT_PROVIDER
+    primary_model = os.environ.get("AGY_SIDE_WATCH_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    routes = [(primary_provider, primary_model)]
+    fb_provider = os.environ.get("AGY_SIDE_WATCH_FALLBACK_PROVIDER", FALLBACK_PROVIDER).strip()
+    fb_model = os.environ.get("AGY_SIDE_WATCH_FALLBACK_MODEL", FALLBACK_MODEL).strip()
+    if fb_provider and fb_model and (fb_provider, fb_model) != (primary_provider, primary_model):
+        routes.append((fb_provider, fb_model))
+    return routes
+
+
+def _available_routes(now_ts: float) -> list[tuple[str, str]]:
+    quota = _load_quota_state()
+    return [(p, m) for p, m in _candidate_routes() if float(quota.get(p, 0.0)) <= now_ts]
 
 
 def _save_state(sid8: str, state: dict[str, Any]) -> None:
@@ -305,6 +402,20 @@ def _condense_transcript(transcript: Path, *, mode: str, cwd: str) -> str:
         elif t == "SYSTEM_MESSAGE" and ("finished with result:" in c or "ALARM" in c):
             digest.append(f"[SYSTEM] {c.strip()[:450]}")
 
+    if mode == "deep" and cwd:
+        try:
+            rt_path = Path(__file__).resolve().parents[1] / "repo_truth.py"
+            if rt_path.is_file():
+                spec = importlib.util.spec_from_file_location("repo_truth", rt_path)
+                if spec and spec.loader:
+                    rt_mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(rt_mod)
+                    digest_txt = str(rt_mod.short_digest(cwd) or "").strip()
+                    if digest_txt:
+                        parts.append("## REPO TRUTH (48h)\n" + digest_txt[:1200])
+        except Exception:  # noqa: BLE001, S110 — fail-open boundary
+            pass
+
     parts.append("## RECENT TRANSCRIPT SLICE\n" + "\n".join(digest))
     joined = "\n\n".join(parts)
     if len(joined) > max_chars:
@@ -377,13 +488,18 @@ def run_worker(
     inject_cd = float(os.environ.get("AGY_SIDE_WATCH_INJECT_COOLDOWN_S", str(INJECT_COOLDOWN_S)))
     if now_ts - float(state.get("last_inject_ts") or 0.0) < inject_cd:
         return {"outcome": "cooldown_inject"}
+    if _daily_inject_count(state, now_ts) >= _daily_inject_cap():
+        return {"outcome": "daily_cap"}
+
+    routes = _available_routes(now_ts)
+    if not routes:
+        return {"outcome": "quota_blocked"}
 
     lock = _acquire_lock(sid8)
     if lock is None:
         return {"outcome": "locked"}
 
     t0 = time.time()
-    model = os.environ.get("AGY_SIDE_WATCH_MODEL", DEFAULT_MODEL)
     effort = (
         os.environ.get("AGY_SIDE_WATCH_FAST_EFFORT", DEFAULT_FAST_EFFORT)
         if mode == "fast"
@@ -402,77 +518,98 @@ def run_worker(
             out_file = Path(tmpdir) / "out.txt"
             ctx_file.write_text(ctx, encoding="utf-8")
 
-            cmd = [
-                _llmx_bin(),
-                "chat",
-                "-p",
-                "codex-cli",
-                "--subscription",
-                "--mode",
-                "chat",
-                "--lean",
-                "-m",
-                model,
-                "-e",
-                effort,
-                "-s",
-                sys_prompt,
-                "--timeout",
-                str(LLM_TIMEOUT_S),
-                "-f",
-                str(ctx_file),
-                "-o",
-                str(out_file),
-                user_prompt,
-            ]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=LLM_TIMEOUT_S + 15,
-                check=False,
-            )
-            elapsed = round(time.time() - t0, 2)
-            raw_reply = out_file.read_text(encoding="utf-8", errors="replace").strip() if out_file.is_file() else ""
-            if proc.returncode != 0 or not raw_reply:
+            last_rec: dict[str, Any] = {"outcome": "quota_blocked"}
+            for provider, model in routes:
+                if out_file.exists():
+                    out_file.unlink()
+                cmd = [
+                    _llmx_bin(),
+                    "chat",
+                    "-p",
+                    provider,
+                    "--subscription",
+                    "--mode",
+                    "chat",
+                    "--lean",
+                    "-m",
+                    model,
+                    "-e",
+                    effort,
+                    "-s",
+                    sys_prompt,
+                    "--timeout",
+                    str(LLM_TIMEOUT_S),
+                    "-f",
+                    str(ctx_file),
+                    "-o",
+                    str(out_file),
+                    user_prompt,
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=LLM_TIMEOUT_S + 15,
+                    check=False,
+                )
+                elapsed = round(time.time() - t0, 2)
+                raw_reply = out_file.read_text(encoding="utf-8", errors="replace").strip() if out_file.is_file() else ""
+                if proc.returncode != 0 or not raw_reply:
+                    stderr_tail = (proc.stderr or "")[-400:]
+                    blocked_until = None
+                    if proc.returncode == 6:
+                        blocked_until = _mark_provider_quota_blocked(provider, proc.stderr or "", now_ts)
+                    rec = {
+                        "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "session": sid8,
+                        "mode": mode,
+                        "trigger": trigger,
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                        "elapsed_s": elapsed,
+                        "ctx_chars": len(ctx),
+                        "outcome": f"error_rc_{proc.returncode}",
+                        "stderr": stderr_tail,
+                    }
+                    if blocked_until is not None:
+                        rec["quota_blocked_until"] = datetime.fromtimestamp(blocked_until, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    _append_log(sid8, rec)
+                    last_rec = rec
+                    if proc.returncode == 6:
+                        continue  # fail over to next available provider
+                    return rec
+
+                outcome, findings = parse_watcher_reply(raw_reply, mode=mode)
+                injected = False
+                if outcome == "findings" and findings:
+                    state = _load_state(sid8)
+                    today = datetime.fromtimestamp(now_ts, UTC).strftime("%Y-%m-%d")
+                    day_count = _daily_inject_count(state, now_ts)
+                    if day_count < _daily_inject_cap():
+                        _post_to_inbox(cwd, sid8, findings)
+                        state["last_inject_ts"] = now_ts
+                        state["inject_day"] = today
+                        state["inject_count_day"] = day_count + 1
+                        _save_state(sid8, state)
+                        injected = True
+
                 rec = {
                     "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "session": sid8,
                     "mode": mode,
                     "trigger": trigger,
+                    "provider": provider,
                     "model": model,
                     "effort": effort,
                     "elapsed_s": elapsed,
                     "ctx_chars": len(ctx),
-                    "outcome": f"error_rc_{proc.returncode}",
-                    "stderr": (proc.stderr or "")[:200],
+                    "outcome": "injected" if injected else outcome,
+                    "findings": [f"{k}: {b}" for k, b in findings],
                 }
                 _append_log(sid8, rec)
                 return rec
-
-            outcome, findings = parse_watcher_reply(raw_reply, mode=mode)
-            injected = False
-            if outcome == "findings" and findings:
-                _post_to_inbox(cwd, sid8, findings)
-                state = _load_state(sid8)
-                state["last_inject_ts"] = now_ts
-                _save_state(sid8, state)
-                injected = True
-
-            rec = {
-                "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "session": sid8,
-                "mode": mode,
-                "trigger": trigger,
-                "model": model,
-                "effort": effort,
-                "elapsed_s": elapsed,
-                "ctx_chars": len(ctx),
-                "outcome": "injected" if injected else outcome,
-                "findings": [f"{k}: {b}" for k, b in findings],
-            }
-            _append_log(sid8, rec)
-            return rec
+            return last_rec
     finally:
         _release_lock(lock)
 
@@ -504,6 +641,10 @@ def decide_stop_trigger(payload: dict[str, Any], *, now: float | None = None) ->
 
     inject_cd = float(os.environ.get("AGY_SIDE_WATCH_INJECT_COOLDOWN_S", str(INJECT_COOLDOWN_S)))
     if now_ts - float(state.get("last_inject_ts") or 0.0) < inject_cd:
+        return None
+    if _daily_inject_count(state, now_ts) >= _daily_inject_cap():
+        return None
+    if not _available_routes(now_ts):
         return None
 
     mode_cd = float(os.environ.get("AGY_SIDE_WATCH_MODE_COOLDOWN_S", str(MODE_COOLDOWN_S)))
@@ -579,6 +720,10 @@ def maybe_spawn_friction(*, sid8: str, cwd: str, transcript_path: str, reason: s
     inject_cd = float(os.environ.get("AGY_SIDE_WATCH_INJECT_COOLDOWN_S", str(INJECT_COOLDOWN_S)))
     mode_cd = float(os.environ.get("AGY_SIDE_WATCH_MODE_COOLDOWN_S", str(MODE_COOLDOWN_S)))
     if now_ts - float(state.get("last_inject_ts") or 0.0) < inject_cd:
+        return False
+    if _daily_inject_count(state, now_ts) >= _daily_inject_cap():
+        return False
+    if not _available_routes(now_ts):
         return False
     if now_ts - float(state.get("last_deep_ts") or 0.0) < mode_cd:
         return False

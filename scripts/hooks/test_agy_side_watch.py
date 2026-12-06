@@ -174,3 +174,60 @@ def test_worker_posts_to_target_session_inbox_and_respects_inject_cooldown(monke
         now=1_800_000_120.0,
     )
     assert res2["outcome"] == "cooldown_inject"
+
+
+def test_worker_exit_6_backoff_failover_stderr_tail_and_daily_cap(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("AGY_SIDE_WATCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("AGY_SIDE_WATCH_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("AGENT_INBOX_HOME", str(tmp_path / "inbox"))
+    monkeypatch.setenv("AGY_SIDE_WATCH_INJECT_COOLDOWN_S", "0")
+    monkeypatch.setenv("AGY_SIDE_WATCH_MAX_DAILY_INJECTIONS", "1")
+    mod = _load_mod()
+
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    tr = tmp_path / "transcript.jsonl"
+    _make_transcript(tr, 4)
+    now = 1_800_000_000.0
+
+    real_run = mod.subprocess.run
+    seen_providers: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        if "-o" not in cmd:
+            return real_run(cmd, **kwargs)
+        prov = cmd[cmd.index("-p") + 1]
+        seen_providers.append(prov)
+        if prov == "codex-cli":
+            class R6:
+                returncode = 6
+                stderr = ("banner " * 80) + "ERROR: You hit your usage limit. try again at Dec 10th, 2026 2:19 PM."
+            return R6()
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("HOLE: Missing negative control on parser.\n", encoding="utf-8")
+        class R0:
+            returncode = 0
+            stderr = ""
+        return R0()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    res = mod.run_worker(sid8="fail0001", cwd=str(repo), transcript_path=str(tr), mode="deep", trigger="friction", now=now)
+    assert res["outcome"] == "injected"
+    assert res["provider"] == "claude-cli"
+    assert seen_providers == ["codex-cli", "claude-cli"]
+
+    # Log must capture stderr tail (with reset time) for the rc=6 primary failure
+    log_lines = [json.loads(ln) for ln in (tmp_path / "logs" / "fail0001.jsonl").read_text().splitlines()]
+    assert log_lines[0]["outcome"] == "error_rc_6"
+    assert "Dec 10th, 2026" in log_lines[0]["stderr"]
+    assert "quota_blocked_until" in log_lines[0]
+
+    # Daily cap reached (1/1) -> next run skips before invoking llmx
+    res_cap = mod.run_worker(sid8="fail0001", cwd=str(repo), transcript_path=str(tr), mode="deep", trigger="friction", now=now + 3600)
+    assert res_cap["outcome"] == "daily_cap"
+
+    # Separate session sees codex-cli still quota-blocked and routes straight to claude-cli
+    seen_providers.clear()
+    res_other = mod.run_worker(sid8="fail0002", cwd=str(repo), transcript_path=str(tr), mode="deep", trigger="friction", now=now + 60)
+    assert res_other["outcome"] == "injected"
+    assert seen_providers == ["claude-cli"]
