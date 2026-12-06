@@ -66,7 +66,7 @@ _BG_DONE_RE = re.compile(r'Task id "([^"]+)" finished with result:')
 _EXIT_CODE_RE = re.compile(r"^(?:Command exited with code|Exit code)\s+(\d+)\.?\s*$", re.IGNORECASE | re.MULTILINE)
 _GIT_FATAL_RE = re.compile(r"\bfatal:|\busage:", re.IGNORECASE)
 _STOP_WRITER_RE = re.compile(r"^STOP\s*\([^)]*\bfrom\s+([A-Za-z0-9._-]+)\):", re.IGNORECASE)
-_STOP_EXEMPT_TOOLS = frozenset({"post_message", "swarm_wait", "send_message", "SendMessage"})
+_STOP_EXEMPT_TOOLS = frozenset({"read_board", "post_message", "swarm_wait", "send_message", "SendMessage"})
 _GENERIC_WRITERS = frozenset({"operator", "agent", "user", "human"})
 
 
@@ -138,7 +138,7 @@ def check_stop_file(
 ) -> str | None:
     """If `~/.claude/STOP/{session_id, session_id[:8], project_slug}` exists, return deny reason.
 
-    Exempts coordination/parking tools (`post_message`, `swarm_wait`, `send_message`, `SendMessage`),
+    Exempts coordination/parking tools (`read_board`, `post_message`, `swarm_wait`, `send_message`, `SendMessage`),
     single-segment `session-state-refresh.py --clear-stop <target>` commands, and the originating
     writer session on project-level (non-session-targeted) STOP files to prevent self-deadlock.
     """

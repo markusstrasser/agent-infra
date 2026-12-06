@@ -529,7 +529,8 @@ def test_stop_exempts_clear_stop_coord_tools_and_project_writer(monkeypatch, tmp
     assert "--clear-stop arena" in denied
     assert "post_message" in denied
 
-    # Halted worker CAN report status and park cleanly.
+    # Halted worker CAN read the board, report status, and park cleanly.
+    assert call("work2222-aaaa", "read_board", {"since": 10}) is None
     assert call("work2222-aaaa", "post_message", {"text": "@coordinator halted"}) is None
     assert call("work2222-aaaa", "swarm_wait", {"since": 10}) is None
     assert call("work2222-aaaa", "send_message", {"text": "halted"}) is None
