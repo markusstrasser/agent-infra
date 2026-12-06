@@ -593,7 +593,7 @@ tags *args:
 # Deterministic $0 repo-truth receipt (net LOC, unwired shadow LOC, suite lag, worktree GB)
 [group('epistemic')]
 truth *args:
-    uv run python3 scripts/repo_truth.py {{args}}
+    uv run python3 scripts/repo_truth.py --repo "{{invocation_directory()}}" {{args}}
 
 # Hook trigger telemetry (default: last 7 days)
 [group('epistemic')]

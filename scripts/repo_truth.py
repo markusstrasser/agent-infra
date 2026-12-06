@@ -642,6 +642,7 @@ def collect_worktree_footprint(
             "agy_count": 0,
             "total_kb": 0,
             "total_mb": 0.0,
+            "unsized_count": 0,
             "entries": [],
         }
 
@@ -660,12 +661,14 @@ def collect_worktree_footprint(
 
     entries.sort(key=lambda e: (-(e["size_kb"] if e["size_kb"] is not None else -1), e["path"]))
     total_kb = sum(e["size_kb"] for e in entries if isinstance(e["size_kb"], int))
+    unsized_count = sum(1 for e in entries if e["size_kb"] is None)
     return {
         "count": len(entries),
         "claude_count": sum(1 for e in entries if e["source"] == "claude"),
         "agy_count": sum(1 for e in entries if e["source"] == "agy"),
         "total_kb": total_kb,
         "total_mb": round(total_kb / 1024.0, 1),
+        "unsized_count": unsized_count,
         "entries": entries,
     }
 
@@ -701,12 +704,14 @@ def collect_repo_truth(
 
     wt_entries.sort(key=lambda e: (-(e["size_kb"] if e["size_kb"] is not None else -1), e["path"]))
     total_kb = sum(e["size_kb"] for e in wt_entries if isinstance(e["size_kb"], int))
+    unsized_count = sum(1 for e in wt_entries if e["size_kb"] is None)
     worktrees = {
         "count": len(wt_entries),
         "claude_count": sum(1 for e in wt_entries if e["source"] == "claude"),
         "agy_count": sum(1 for e in wt_entries if e["source"] == "agy"),
         "total_kb": total_kb,
         "total_mb": round(total_kb / 1024.0, 1),
+        "unsized_count": unsized_count,
         "entries": wt_entries,
     }
 
@@ -728,6 +733,14 @@ def _fmt_size(kb: int) -> str:
     if kb >= 1024:
         return f"{kb / 1024:.1f}MB"
     return f"{kb}KB"
+
+
+def _fmt_wt_total(wt: dict[str, Any]) -> str:
+    base = _fmt_size(int(wt.get("total_kb") or 0))
+    unsized = int(wt.get("unsized_count") or 0)
+    if unsized > 0:
+        return f"≥{base} ({unsized} unsized)"
+    return base
 
 
 def format_short_digest(data: dict[str, Any]) -> str:
@@ -764,7 +777,7 @@ def format_short_digest(data: dict[str, Any]) -> str:
         )
 
     wt_line = (
-        f"worktrees: {wt['count']} ({_fmt_size(wt['total_kb'])}; "
+        f"worktrees: {wt['count']} ({_fmt_wt_total(wt)}; "
         f"claude={wt['claude_count']}, agy={wt['agy_count']})"
     )
 
@@ -817,7 +830,7 @@ def format_report(data: dict[str, Any]) -> str:
         )
 
     lines.append(
-        f"Worktrees: {wt['count']} total ({_fmt_size(wt['total_kb'])}; "
+        f"Worktrees: {wt['count']} total ({_fmt_wt_total(wt)}; "
         f"claude={wt['claude_count']}, agy={wt['agy_count']})"
     )
     for entry in wt["entries"][:8]:

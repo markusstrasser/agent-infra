@@ -273,3 +273,32 @@ def test_cli_json_and_short_modes(tmp_path: Path, capsys):
     # Invalid repo exits non-zero cleanly
     rc = rt.main(["--repo", str(tmp_path / "nope"), "--since", "48h"])
     assert rc == 2
+
+
+def test_unsized_worktree_timeout_surfaces_lower_bound_marker(tmp_path: Path, monkeypatch):
+    """When du -sk times out (returns None), reports must mark ≥X (N unsized) instead of silently under-reporting."""
+    repo, _now = _make_temp_repo(tmp_path, name="wt-timeout")
+    wt1 = repo / ".claude" / "worktrees" / "fast-wt"
+    wt2 = repo / ".claude" / "worktrees" / "huge-wt"
+    wt1.mkdir(parents=True)
+    wt2.mkdir(parents=True)
+
+    def fake_du(path: Path, *, timeout: float = 4.0) -> int | None:
+        return None if path.name == "huge-wt" else 2048
+
+    monkeypatch.setattr(rt, "_du_kb", fake_du)
+    data = rt.collect_repo_truth(
+        repo,
+        since="48h",
+        test_health_path=tmp_path / "none.jsonl",
+        agy_worktrees_dir=tmp_path / "none-agy",
+    )
+    wt = data["worktrees"]
+    assert wt["count"] == 2
+    assert wt["unsized_count"] == 1
+    assert wt["total_kb"] == 2048
+    short = rt.format_short_digest(data)
+    full = rt.format_report(data)
+    assert "≥2.0MB (1 unsized)" in short
+    assert "≥2.0MB (1 unsized)" in full
+
