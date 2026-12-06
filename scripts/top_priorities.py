@@ -74,9 +74,9 @@ def _age_days(last_seen: str) -> int | None:
         return None
 
 
-def _run_json(cmd: list[str]) -> list | dict | None:
+def _run_json(cmd: list[str], timeout: int = 45) -> list | dict | None:
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
         return json.loads(out) if out.strip() else None
     except Exception:
         return None

@@ -1539,6 +1539,38 @@ def check_cross_harness_shell_env() -> list[Check]:
     return checks
 
 
+def check_autocompact_settings() -> list[Check]:
+    """Catch silent vendor overwrites of ~/.claude/settings.json autoCompactWindow.
+
+    On 2026-12-04 Claude Code 2.1.337 wrote modelSettings.<model>.autoCompactWindow="auto",
+    overriding top-level autoCompactWindow=400000 and pushing 10 sessions to 467K-657K.
+    """
+    c = Check("global:autocompact-window", "global")
+    if not GLOBAL_SETTINGS.is_file():
+        return [c.ok("no global settings")]
+    try:
+        data = json.loads(GLOBAL_SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [c.fail(f"invalid settings.json: {exc}")]
+    top_win = data.get("autoCompactWindow")
+    model_settings = data.get("modelSettings") or {}
+    bad: list[str] = []
+    if isinstance(top_win, (int, float)) and top_win > 400_000:
+        bad.append(f"top-level autoCompactWindow={top_win} > 400000")
+    if isinstance(model_settings, dict):
+        for model, cfg in model_settings.items():
+            if not isinstance(cfg, dict):
+                continue
+            mw = cfg.get("autoCompactWindow")
+            if mw is None:
+                continue
+            if mw == "auto" or (isinstance(mw, (int, float)) and mw > 400_000) or (top_win is not None and mw != top_win):
+                bad.append(f"modelSettings.{model}.autoCompactWindow={mw!r} overrides top-level {top_win!r}")
+    if bad:
+        return [c.fail("; ".join(bad))]
+    return [c.ok(f"autoCompactWindow={top_win!r}, no modelSettings override")]
+
+
 def run_all_checks(project_filter: str | None = None) -> list[Check]:
     """Run all checks, optionally filtered to one project."""
     all_checks: list[Check] = []
@@ -1573,6 +1605,7 @@ def run_all_checks(project_filter: str | None = None) -> list[Check]:
         all_checks.extend(check_approval_tiers())
         all_checks.extend(check_critique_routing_verdict())
         all_checks.extend(check_cross_harness_shell_env())
+        all_checks.extend(check_autocompact_settings())
         all_checks.extend(check_context_load_size(CLAUDE_DIR / "rules", "global",
                                                   Path.home() / "Projects" / "skills"))
 

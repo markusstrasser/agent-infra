@@ -224,7 +224,7 @@ def _phase_surface() -> dict:
     try:
         r = _run(
             [sys.executable, str(SCRIPTS / "pulse.py"), "status", "--write-inbox"],
-            timeout=120,
+            timeout=180,
         )
         return {"ok": r.returncode in (0, 1), "exit": r.returncode, "log": (r.stdout or r.stderr or "")[:300]}
     except Exception as exc:
