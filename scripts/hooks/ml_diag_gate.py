@@ -58,6 +58,10 @@ from cli_breaker_lib import (
     resolve_project_slug,
     unquote_json_str,
 )
+from data_audit_lib import (
+    VALID_REGIME_TAGS,
+    audit_data_confounders_split,
+)
 
 SCHEMA_VERSION = "ml-diag-receipt/2"
 LEGACY_SCHEMA_VERSION = "ml-diag-receipt/1"
@@ -70,6 +74,7 @@ CANONICAL_MANIFEST_RELPATHS: tuple[str, ...] = (
 MAX_RECEIPT_AGE_S = 48 * 3600
 MAX_FUTURE_SKEW_S = 300
 MAX_CHEAP_SMOKE_DOLLARS = 0.50
+DATA_AUDIT_REQUIRED_DOLLARS = 2.00
 MAX_RECEIPT_BYTES = 4 * 1024 * 1024
 MAX_RECEIPT_CANDIDATES = 20
 MAX_EVIDENCE_ENTRIES = 8
@@ -362,34 +367,92 @@ def _parse_modal_run_segment(seg: list[str]) -> tuple[str, bool, list[str]] | No
 
 
 def _parse_dollar_float(raw: str) -> float | None:
-    s = raw.strip().lstrip("$")
-    if not s:
+    # Reject shell variables/expansions (`$1`, `$CAP`, `${CAP}`) instead of stripping `$` into a literal float.
+    s = raw.strip()
+    if not s or "$" in s:
         return None
     try:
         val = float(s)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return val if math.isfinite(val) else None
 
 
-def has_cheap_or_dry_bypass(script_args: list[str]) -> bool:
-    """Return True if `script_args` is `--dry-run`, `--eval-only`, `0 < --max-dollars <= 0.50`,
-    or `--allow-unverified-smoke` / `--smoke` (unless an explicit `--max-dollars` outside `(0, 0.50]` is also passed).
+def extract_dollar_cap_state(script_args: list[str]) -> tuple[float | None, str]:
+    """Inspect `--max-dollars`/`--max-cost`/`--max-budget` flags (last flag wins).
 
-    Strictly requires `0.0 < cap` because trainers like `modal_ppo.py` treat `0` as falsy (`max_dollars or 1.50`).
+    Returns `(cap, status)` where `status` is:
+      - `"absent"`: no dollar-cap flag appeared
+      - `"parsed"`: last cap flag parsed to a finite float
+      - `"unparseable"`: last cap flag was non-numeric/non-finite/shell-var (e.g. `$CAP`, `inf`)
     """
-    last_dollar_cap: float | None = None
-    has_smoke = False
+    cap: float | None = None
+    status = "absent"
     i = 0
     n = len(script_args)
     while i < n:
         tok = script_args[i]
         low = tok.lower()
+        if "=" in low:
+            flag, rhs = tok.split("=", 1)
+            if flag.lower() in _DOLLAR_CAP_FLAGS:
+                parsed = _parse_dollar_float(rhs)
+                if parsed is not None:
+                    cap = parsed
+                    status = "parsed"
+                else:
+                    cap = None
+                    status = "unparseable"
+            i += 1
+            continue
+        if low in _DOLLAR_CAP_FLAGS:
+            if i + 1 < n:
+                parsed = _parse_dollar_float(script_args[i + 1])
+                if parsed is not None:
+                    cap = parsed
+                    status = "parsed"
+                else:
+                    cap = None
+                    status = "unparseable"
+                i += 2
+            else:
+                cap = None
+                status = "unparseable"
+                i += 1
+            continue
+        i += 1
+    return cap, status
+
+
+def extract_dollar_cap(script_args: list[str]) -> float | None:
+    """Return the last finite dollar cap when parsed cleanly, else None."""
+    cap, status = extract_dollar_cap_state(script_args)
+    return cap if status == "parsed" else None
+
+
+def _exceeds_dollar_threshold(cap: float | None, cap_status: str, threshold: float) -> bool:
+    """True when cap is > threshold, omitted, zero/default, or an unparseable shell var (fail-closed)."""
+    if cap_status != "parsed":
+        return True
+    if cap is None or cap <= 0.0:
+        return True
+    return cap > threshold
+
+
+def has_cheap_or_dry_bypass(script_args: list[str]) -> bool:
+    """Return True if `script_args` is `--dry-run`, `--eval-only`, `0 < --max-dollars <= 0.50`,
+    or `--allow-unverified-smoke` / `--smoke` (unless an explicit `--max-dollars` outside `(0, 0.50]`
+    or an unparseable cap like `$CAP`/`inf` is also passed).
+
+    Strictly requires `0.0 < cap` because trainers like `modal_ppo.py` treat `0` as falsy (`max_dollars or 1.50`).
+    """
+    has_smoke = False
+    for tok in script_args:
+        low = tok.lower()
         if low in _ALWAYS_FREE_FLAGS:
             return True
         if low in _SMOKE_BYPASS_FLAGS:
             has_smoke = True
-            i += 1
             continue
         if "=" in low:
             flag, val = low.split("=", 1)
@@ -397,21 +460,11 @@ def has_cheap_or_dry_bypass(script_args: list[str]) -> bool:
                 return True
             if flag in _SMOKE_BYPASS_FLAGS and val in _TRUTHY_FLAG_VALS:
                 has_smoke = True
-            elif flag in _DOLLAR_CAP_FLAGS:
-                parsed = _parse_dollar_float(val)
-                if parsed is not None:
-                    last_dollar_cap = parsed
-            i += 1
-            continue
-        if low in _DOLLAR_CAP_FLAGS and i + 1 < n:
-            parsed = _parse_dollar_float(script_args[i + 1])
-            if parsed is not None:
-                last_dollar_cap = parsed
-            i += 2
-            continue
-        i += 1
 
-    if last_dollar_cap is not None:
+    last_dollar_cap, cap_status = extract_dollar_cap_state(script_args)
+    if cap_status == "unparseable":
+        return False
+    if cap_status == "parsed" and last_dollar_cap is not None:
         return 0.0 < last_dollar_cap <= MAX_CHEAP_SMOKE_DOLLARS
     return has_smoke
 
@@ -799,6 +852,7 @@ def validate_receipt(
     receipt_path: Path | None = None,
     expected_git_sha: str | None = None,
     expected_config: str | None = None,
+    require_data_audit: bool = False,
 ) -> list[str]:
     """Validate a parsed `ml-diag-receipt/2` dict; return list of failure reasons (empty = valid)."""
     now_ts = time.time() if now is None else now
@@ -945,6 +999,21 @@ def validate_receipt(
     if "artifacts" in data and not isinstance(data["artifacts"], list):
         errors.append("artifacts must be a JSON list")
 
+    # 8. Data-vs-compute confounder audit: strictly validated whenever present (require_complete=True);
+    # required outright when repo manifest opts into `require_data_audit_above_dollars`.
+    if "data_audit" in data:
+        if data["data_audit"] is None:
+            errors.append("data_audit: DATA_AUDIT_EMPTY: data_audit cannot be null")
+        else:
+            da_errors, _ = audit_data_confounders_split(data["data_audit"], require_complete=True)
+            errors.extend(f"data_audit: {msg}" for msg in da_errors)
+    elif require_data_audit:
+        errors.append(
+            f"data_audit is required for paid runs > ${DATA_AUDIT_REQUIRED_DOLLARS:.2f} "
+            "(run ml-ladder/scripts/preflight_check.py --check-data-confounders <audit.json> --require-complete "
+            "and embed clean data_audit in receipt)"
+        )
+
     return errors
 
 
@@ -1012,7 +1081,10 @@ def _format_age(age_s: float | None) -> str:
 def _parse_max_age_hours(raw: Any) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return DEFAULT_TOOL_MAX_AGE_HOURS
-    val = float(raw)
+    try:
+        val = float(raw)
+    except (ValueError, OverflowError):
+        return DEFAULT_TOOL_MAX_AGE_HOURS
     return val if (math.isfinite(val) and val > 0.0) else DEFAULT_TOOL_MAX_AGE_HOURS
 
 
@@ -1448,6 +1520,7 @@ def _load_and_validate_candidate(
     base_dir: Path | None,
     expected_git_sha: str | None,
     expected_config: str | None,
+    require_data_audit: bool = False,
 ) -> tuple[bool, list[str]]:
     """Read, parse, and validate one receipt candidate. Returns `(matched_selector, errors)`."""
     try:
@@ -1478,8 +1551,100 @@ def _load_and_validate_candidate(
         receipt_path=cand,
         expected_git_sha=expected_git_sha,
         expected_config=expected_config,
+        require_data_audit=require_data_audit,
     )
     return True, errors
+
+
+def _manifest_data_audit_threshold(cwd: str, *, workspace_cwd: str = "") -> float | None:
+    """Return optional `require_data_audit_above_dollars` float from repo canonical_tools manifest."""
+    found = find_canonical_tools_manifest(cwd, workspace_cwd=workspace_cwd)
+    if found is None:
+        return None
+    manifest = _load_canonical_manifest(found[0])
+    if manifest is None:
+        return None
+    raw = manifest.get("require_data_audit_above_dollars")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        val = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def check_ml_data_audit_advisory(
+    cmd: str, *, cwd: str = "", workspace_cwd: str = "", now: float | None = None
+) -> str | None:
+    """Advisory for paid launches passing v2 receipt checks when:
+      1. Receipt embeds `data_audit` with non-empty warnings (e.g. `SUBSTRATE_FIX_EXEMPT` or `SCREEN_ADVISORY`) —
+         so substrate-fix and screen exemptions are ALWAYS visible, never a silent bypass; OR
+      2. Launch exceeds `$2.00` (or has omitted/unparseable cap) and receipt lacks `data_audit` (when repo
+         manifest has not opted into `require_data_audit_above_dollars` hard-deny).
+    """
+    if not cmd or "modal" not in cmd.lower():
+        return None
+    now_ts = time.time() if now is None else now
+    eff_cwd = cwd
+    for seg in _split_segments(cmd):
+        if seg and seg[0] == "cd":
+            eff_cwd = _apply_cd(seg, eff_cwd)
+            continue
+        parsed = _parse_modal_run_segment(seg)
+        if parsed is None:
+            continue
+        func_ref, is_module, script_args = parsed
+        if not is_training_modal_target(func_ref, is_module=is_module):
+            continue
+        if has_cheap_or_dry_bypass(script_args):
+            continue
+        cap, cap_status = extract_dollar_cap_state(script_args)
+        repo_cwd = _resolve_effective_repo_cwd(eff_cwd, func_ref=func_ref, workspace_cwd=workspace_cwd)
+        manifest_thresh = _manifest_data_audit_threshold(repo_cwd, workspace_cwd=workspace_cwd)
+        preferred_cfg = _extract_script_flag_value(script_args, _CONFIG_SELECTOR_FLAGS)
+        explicit_receipt = _extract_script_flag_value(script_args, _RECEIPT_SELECTOR_FLAGS)
+        _, existing = candidate_receipt_files(
+            repo_cwd, preferred_config=preferred_cfg, explicit_path=explicit_receipt
+        )
+        base_dir = _find_repo_root(repo_cwd) or (Path(repo_cwd).resolve() if repo_cwd else None)
+        head_sha = resolve_git_head_sha(repo_cwd)
+        for cand in existing[:MAX_RECEIPT_CANDIDATES]:
+            matched, errs = _load_and_validate_candidate(
+                cand,
+                now_ts=now_ts,
+                base_dir=base_dir,
+                expected_git_sha=head_sha,
+                expected_config=preferred_cfg or None,
+                require_data_audit=False,
+            )
+            if not matched or errs:
+                continue
+            try:
+                parsed_json = json.loads(cand.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if not isinstance(parsed_json, dict):
+                return None
+            if "data_audit" in parsed_json and isinstance(parsed_json["data_audit"], dict):
+                _, da_warns = audit_data_confounders_split(parsed_json["data_audit"], require_complete=True)
+                if da_warns:
+                    return (
+                        f"DATA-AUDIT ADVISORY: `modal run {func_ref}` passed with data_audit exemptions/warnings "
+                        f"in `{cand.name}`: {'; '.join(da_warns[:4])}"
+                    )
+                return None
+            if manifest_thresh is None and _exceeds_dollar_threshold(cap, cap_status, DATA_AUDIT_REQUIRED_DOLLARS):
+                cap_desc = f"${cap:.2f}" if (cap_status == "parsed" and cap is not None) else f"cap={cap_status}"
+                return (
+                    f"DATA-AUDIT ADVISORY: Paid launch `modal run {func_ref}` ({cap_desc} > ${DATA_AUDIT_REQUIRED_DOLLARS:.2f} "
+                    f"or unspecified) uses receipt `{cand.name}` with no `data_audit` block. "
+                    "Before running algo/arch contrasts, verify data/teacher ceiling, stomp share, feature/action support, "
+                    "and prior-anchor controls via `ml-ladder/scripts/preflight_check.py --check-data-confounders <audit.json> --require-complete` "
+                    "(or embed `data_audit` in the receipt; set `require_data_audit_above_dollars` in canonical_tools.json to hard-gate)."
+                )
+            return None
+    return None
 
 
 def check_ml_spend_gate(
@@ -1518,6 +1683,11 @@ def check_ml_spend_gate(
         tool_problems = _check_required_before_paid(repo_cwd, now_ts=now_ts, workspace_cwd=workspace_cwd)
 
         # 2. Validate matching `ml-diag-receipt/2` receipt(s).
+        cap, cap_status = extract_dollar_cap_state(script_args)
+        manifest_da_thresh = _manifest_data_audit_threshold(repo_cwd, workspace_cwd=workspace_cwd)
+        require_data_audit = (
+            manifest_da_thresh is not None and _exceeds_dollar_threshold(cap, cap_status, manifest_da_thresh)
+        )
         preferred_cfg = _extract_script_flag_value(script_args, _CONFIG_SELECTOR_FLAGS)
         explicit_receipt = _extract_script_flag_value(script_args, _RECEIPT_SELECTOR_FLAGS)
         project, existing = candidate_receipt_files(
@@ -1545,6 +1715,7 @@ def check_ml_spend_gate(
                     base_dir=base_dir,
                     expected_git_sha=head_sha,
                     expected_config=preferred_cfg or None,
+                    require_data_audit=require_data_audit,
                 )
                 if not matched:
                     continue

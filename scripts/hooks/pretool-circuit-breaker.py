@@ -585,7 +585,7 @@ def _telemetry_dir() -> Path:
     return Path(os.environ.get("TRANSCRIPT_TELEMETRY_DIR", "/tmp/transcript-telemetry"))
 
 
-_ALLOWED_AGY_ADVISORY_PREFIXES = ("TOOL-NEGLECT ALARM:", "LANE-CARGO ADVISORY:")
+_ALLOWED_AGY_ADVISORY_PREFIXES = ("TOOL-NEGLECT ALARM:", "LANE-CARGO ADVISORY:", "DATA-AUDIT ADVISORY:")
 
 
 def _queue_agy_advisory(sid: str, message: str, now_ts: float) -> None:
@@ -1020,7 +1020,13 @@ def evaluate_decision(
             return None, advisory
 
     if tool_name in ("run_command", "Bash"):
-        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        cmd = _normalize_shell_cmd(tool_args.get("CommandLine") or tool_args.get("command"))
+        if "modal" in cmd.lower():
+            from ml_diag_gate import check_ml_data_audit_advisory
+
+            da_adv = check_ml_data_audit_advisory(cmd, cwd=cwd, workspace_cwd=workspace_cwd, now=now_ts)
+            if da_adv:
+                return None, da_adv
         if "cargo" in cmd.lower():
             bare_sub = detect_bare_arena_cargo(cmd, cwd=cwd, workspace_cwd=workspace_cwd)
             if bare_sub:

@@ -276,6 +276,65 @@ def _load_tick_state() -> dict | None:
         return None
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_confounder_sweep(repo: Path | None = None) -> dict | None:
+    """Read fresh confounder-sweep-latest.json (or error artifact) directly so surface is never 1 tick late."""
+    base = (repo or REPO) / "artifacts" / "pulse"
+    err_file = base / "confounder-sweep-error.json"
+    if err_file.is_file():
+        try:
+            err_obj = json.loads(err_file.read_text(encoding="utf-8"))
+            if isinstance(err_obj, dict) and err_obj.get("error"):
+                return {"error": str(err_obj["error"])}
+        except (OSError, ValueError):
+            return {"error": "unreadable confounder-sweep-error.json"}
+    state_file = base / "confounder-sweep-latest.json"
+    if not state_file.is_file():
+        return None
+    try:
+        rep = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(rep, dict):
+            return {"error": "malformed confounder-sweep-latest.json"}
+        counts = rep.get("counts") if isinstance(rep.get("counts"), dict) else {}
+        delta = rep.get("delta") if isinstance(rep.get("delta"), dict) else {}
+        cov = rep.get("coverage_summary") if isinstance(rep.get("coverage_summary"), dict) else {}
+        findings = rep.get("findings") if isinstance(rep.get("findings"), list) else []
+        new_high = delta.get("new_high") if isinstance(delta.get("new_high"), list) else []
+        # Always surface NEW high findings FIRST so "N new high" never displays only older items.
+        ordered: list[dict] = []
+        seen: set[tuple] = set()
+        for item in (*new_high, *findings):
+            if not isinstance(item, dict):
+                continue
+            key = (item.get("project"), item.get("vertical"), item.get("code"), item.get("evidence"), item.get("summary"))
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(item)
+            if len(ordered) >= 6:
+                break
+        high_n = _safe_int(counts.get("high"), 0)
+        return {
+            "generated_utc": rep.get("generated_utc"),
+            "high_count": high_n,
+            "total_count": _safe_int(counts.get("total"), len(findings)),
+            "new_high_count": _safe_int(delta.get("new_high_count"), high_n),
+            "measured_slots": _safe_int(cov.get("measured_slots"), 0),
+            "total_slots": _safe_int(cov.get("total_slots"), 0),
+            "top": ordered,
+        }
+    except (OSError, ValueError):
+        return {"error": "unreadable confounder-sweep-latest.json"}
+
+
 def _priorities_head(n: int = 5) -> list[dict]:
     sys.path.insert(0, str(REPO / "scripts"))
     try:
@@ -302,6 +361,7 @@ def gather_status(repo: Path | None = None) -> dict:
     canary = canary_summary()
     maintain = _latest_maintain_draft()
     tick = _load_tick_state()
+    confounder = _load_confounder_sweep(repo)
     return {
         "funnel": funnel,
         "funnel_needs_attention": lf.needs_attention(funnel),
@@ -314,6 +374,7 @@ def gather_status(repo: Path | None = None) -> dict:
         "canary": canary,
         "maintain_draft": maintain,
         "tick": tick,
+        "confounder_sweep": confounder,
         "priorities": _priorities_head(),
     }
 
@@ -343,6 +404,19 @@ def status_needs_attention(m: dict) -> bool:
         return True
     if sense.get("blindspot_flags", 0) > 0:
         return True
+    # Surface NEW high-severity confounders (delta-only to avoid daily repeat spam) or sweep sensor errors!
+    cs = m.get("confounder_sweep")
+    if isinstance(cs, dict):
+        if cs.get("error"):
+            return True
+        if cs.get("new_high_count", 0) > 0:
+            return True
+    else:
+        if sense.get("confounder_sweep_error"):
+            return True
+        new_hi = sense.get("confounder_new_high_count", sense.get("confounder_high_count", 0))
+        if new_hi > 0:
+            return True
     if m.get("priorities"):
         return True
     return False
@@ -378,6 +452,44 @@ def render_status(m: dict) -> str:
         parts.append(f"## Blindspot ({sense.get('blindspot_flags', len(sense['blindspot_top']))} flags)")
         for f in sense["blindspot_top"][:6]:
             parts.append(f"- `{f.get('project', '?')}/{f.get('session', '?')}` [{f.get('type', '?')}]")
+        parts.append("")
+    cs = m.get("confounder_sweep")
+    if isinstance(cs, dict):
+        if cs.get("error"):
+            parts.append("## Confounder sweep")
+            parts.append(f"- ✗ **SENSOR ERROR**: {str(cs['error'])[:180]}")
+            parts.append("")
+        elif cs.get("top"):
+            cov_note = (
+                f" · cov {cs['measured_slots']}/{cs['total_slots']}"
+                if cs.get("total_slots", 0) > 0 and cs.get("measured_slots", 0) < cs.get("total_slots", 0)
+                else ""
+            )
+            parts.append(
+                f"## Confounder sweep ({cs.get('new_high_count', 0)} new high · "
+                f"{cs.get('high_count', 0)} high / {cs.get('total_count', len(cs['top']))} total{cov_note})"
+            )
+            for f in cs["top"][:6]:
+                parts.append(
+                    f"- **[{str(f.get('severity', '?')).upper()}] `{f.get('project', '?')}` · "
+                    f"{f.get('vertical', '?')}/{f.get('code', '?')}**: {str(f.get('summary', ''))[:120]}"
+                )
+            parts.append("")
+    elif sense.get("confounder_sweep_error"):
+        parts.append("## Confounder sweep")
+        parts.append(f"- ✗ **SENSOR ERROR**: {str(sense['confounder_sweep_error'])[:180]}")
+        parts.append("")
+    elif sense.get("confounder_top"):
+        parts.append(
+            f"## Confounder sweep ({sense.get('confounder_new_high_count', sense.get('confounder_high_count', 0))} new high · "
+            f"{sense.get('confounder_high_count', 0)} high / "
+            f"{sense.get('confounder_findings_count', len(sense['confounder_top']))} total)"
+        )
+        for f in sense["confounder_top"][:6]:
+            parts.append(
+                f"- **[{str(f.get('severity', '?')).upper()}] `{f.get('project', '?')}` · "
+                f"{f.get('vertical', '?')}/{f.get('code', '?')}**: {str(f.get('summary', ''))[:120]}"
+            )
         parts.append("")
     parts.append("## Instrument canary")
     if m["canary"]["alarm_count"]:

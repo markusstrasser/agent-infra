@@ -525,6 +525,11 @@ fold-detect *args:
 epistemic-lint *args:
     uv run python3 scripts/epistemic-lint.py {{args}}
 
+# Proactive 7-vertical confounder sweep across active projects ($0 default; --redteam adds Fable review)
+[group('epistemic')]
+confounder-sweep *args:
+    uv run python3 scripts/confounder_sweep.py {{args}}
+
 # Per-model /critique axis quality from .model-review artifacts (report-only).
 # `just critique-health --days 30` for current-config drift; flags noisy axes.
 [group('epistemic')]

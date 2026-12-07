@@ -152,3 +152,87 @@ def test_cmd_status_write_inbox_when_attention(tmp_path, monkeypatch):
     assert pulse.cmd_status(Args()) == 0
     assert inbox.is_file()
     assert "Control plane" in inbox.read_text()
+
+
+def test_status_surfaces_confounder_delta_fresh_state_and_sensor_error(tmp_path):
+    base = {
+        "funnel_needs_attention": False,
+        "questions_count": 0,
+        "questions_section": "",
+        "canary": {"alarm_count": 0, "alarms": [], "ok": []},
+        "predictions_due": [],
+        "maintain_draft": None,
+        "priorities": [],
+        "funnel": {
+            "captured": 0,
+            "classified": 0,
+            "unclassified": 0,
+            "quarantine_pending": 0,
+            "steward_proposals": 0,
+            "rsi_close_pending": 0,
+            "close_queue_open": 0,
+            "fm_evidence_rows": 0,
+            "disposition_queue": 0,
+            "rsi_pending": [],
+            "quarantine": [],
+            "session_split_7d": {},
+        },
+        "tick": None,
+    }
+
+    # Standing HIGHs with new_high_count=0 MUST NOT spam daily attention!
+    standing = {
+        **base,
+        "confounder_sweep": {
+            "high_count": 5,
+            "total_count": 8,
+            "new_high_count": 0,
+            "top": [{"project": "arena", "vertical": "data_support", "severity": "high", "code": "CELL_ZERO_CEILING", "summary": "0/32"}],
+        },
+    }
+    assert not pulse.status_needs_attention(standing)
+
+    # Fresh NEW high finding appears FIRST even behind 6 older findings, and null counts never crash!
+    fresh_dir = tmp_path / "artifacts" / "pulse"
+    fresh_dir.mkdir(parents=True)
+    old_findings = [
+        {"project": "arena", "vertical": "compute_cadence", "severity": "high", "code": f"OLD_{i}", "summary": f"old {i}"}
+        for i in range(6)
+    ]
+    new_finding = {
+        "project": "arena",
+        "vertical": "affordance_sim",
+        "severity": "high",
+        "code": "ZERO_ELIGIBLE_ACTION_HEAD_HISTORY",
+        "summary": "ground had 0 eligible samples",
+    }
+    (fresh_dir / "confounder-sweep-latest.json").write_text(
+        json.dumps(
+            {
+                "generated_utc": "2026-12-07T06:30:00Z",
+                "counts": {"high": None, "total": 7},
+                "coverage_summary": {"measured_slots": 5, "total_slots": 7},
+                "delta": {"baseline_present": True, "new_high_count": 1, "new_high": [new_finding]},
+                "findings": old_findings + [new_finding],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = pulse._load_confounder_sweep(tmp_path)
+    assert loaded is not None and loaded["new_high_count"] == 1
+    assert loaded["top"][0]["code"] == "ZERO_ELIGIBLE_ACTION_HEAD_HISTORY"
+    fresh_m = {**base, "confounder_sweep": loaded}
+    assert pulse.status_needs_attention(fresh_m)
+    rendered = pulse.render_status(fresh_m)
+    assert "cov 5/7" in rendered
+    assert "ZERO_ELIGIBLE_ACTION_HEAD_HISTORY" in rendered
+
+    # Dead sensor error file MUST trigger attention and surface loudly
+    (fresh_dir / "confounder-sweep-error.json").write_text(
+        json.dumps({"ts": "2026-12-07T06:30:00Z", "error": "boom timeout"}), encoding="utf-8"
+    )
+    err_loaded = pulse._load_confounder_sweep(tmp_path)
+    assert err_loaded is not None and "boom timeout" in err_loaded["error"]
+    err_m = {**base, "confounder_sweep": err_loaded}
+    assert pulse.status_needs_attention(err_m)
+    assert "SENSOR ERROR" in pulse.render_status(err_m)

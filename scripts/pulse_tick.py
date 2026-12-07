@@ -147,6 +147,51 @@ def _phase_sense() -> dict:
     except Exception as exc:
         out["register_impl_error"] = str(exc)[:120]
 
+    # proactive cross-vertical confounder sweep ($0 deterministic pass; advisory, never flips tick ok)
+    sweep_state = STATE_DIR / "confounder-sweep-latest.json"
+    sweep_err_file = STATE_DIR / "confounder-sweep-error.json"
+    try:
+        r = _run(
+            [sys.executable, str(SCRIPTS / "confounder_sweep.py"), "--json", "--write-state", str(sweep_state)],
+            timeout=120,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            rep = json.loads(r.stdout)
+            counts = rep.get("counts") or {}
+            delta = rep.get("delta") or {}
+            findings = rep.get("findings") or []
+            out["confounder_findings_count"] = int(counts.get("total", len(findings)))
+            out["confounder_high_count"] = int(counts.get("high", 0))
+            out["confounder_new_high_count"] = int(delta.get("new_high_count", counts.get("high", 0)))
+            out["confounder_top"] = [
+                {
+                    "project": f.get("project"),
+                    "vertical": f.get("vertical"),
+                    "severity": f.get("severity"),
+                    "code": f.get("code"),
+                    "summary": str(f.get("summary") or "")[:140],
+                }
+                for f in findings[:8]
+            ]
+            sweep_err_file.unlink(missing_ok=True)
+        else:
+            err_msg = (r.stderr or r.stdout or f"exit {r.returncode}")[:200]
+            out["confounder_sweep_error"] = err_msg
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            sweep_err_file.write_text(
+                json.dumps({"ts": _utc_now(), "error": err_msg}) + "\n", encoding="utf-8"
+            )
+    except Exception as exc:
+        err_msg = str(exc)[:200]
+        out["confounder_sweep_error"] = err_msg
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            sweep_err_file.write_text(
+                json.dumps({"ts": _utc_now(), "error": err_msg}) + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
+
     return out
 
 

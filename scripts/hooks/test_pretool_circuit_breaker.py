@@ -2000,3 +2000,153 @@ def test_subagent_cli_breaker_syncs_from_subagent_transcript_not_parent(monkeypa
     )
     assert parent_modal is None
 
+
+def test_ml_spend_gate_data_audit_over_two_dollars_and_confounder_blocks(monkeypatch, tmp_path: Path):
+    """Positive + negative controls for data_audit gating, manifest opt-in, shell vars, and substrate fixes."""
+    _setup_dirs(monkeypatch, tmp_path)
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("ML_DIAG_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("ML_DIAG_RECEIPT_PATH", raising=False)
+    mod = _load_mod(HOOK, "pretool_cb_data_audit")
+    gate = _load_mod(ML_GATE, "ml_diag_gate_data_audit")
+
+    repo = tmp_path / "arena"
+    (repo / ".git").mkdir(parents=True)
+    now_ts = 1_796_600_000.0
+    receipt_path = gate.receipt_path_for("arena", "a6881b43", "cfg_wave4c", cache_dir=cache_dir)
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def eval_agy(cmd: str) -> tuple[str | None, str | None]:
+        return mod.evaluate_decision(
+            {
+                "conversationId": "ml-data-audit",
+                "cwd": str(repo),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            dialect="agy",
+            now=now_ts,
+        )
+
+    # 1. Producer-compatible default (no manifest opt-in):
+    #    Valid v2 receipt WITHOUT data_audit -> ALLOWED with zero advisory at <= $2.00;
+    #    ALLOWED with loud DATA-AUDIT ADVISORY at > $2.00, omitted cap, or shell var `$CAP`!
+    base_rcpt = _valid_receipt_v2(tmp_path, now_ts, git_sha="a6881b43", config_hash="cfg_wave4c")
+    receipt_path.write_text(json.dumps(base_rcpt), encoding="utf-8")
+    assert eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 2.00") == (None, None)
+    for high_cmd in (
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 5.00",
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars=5.00",
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c",
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars $CAP",
+        'modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars "$1"',
+    ):
+        deny, adv = eval_agy(high_cmd)
+        assert deny is None, f"expected producer-compatible allow+advisory for {high_cmd}, got deny={deny}"
+        assert adv is not None and adv.startswith("DATA-AUDIT ADVISORY:"), f"expected advisory for {high_cmd}"
+
+    # Unparseable cap override `--max-dollars 0.40 --max-dollars inf` / `"$1"` MUST NOT bypass via 0.40 or literal $1!
+    receipt_path.unlink()
+    deny_inf, _ = eval_agy("modal run bots/modal_ppo.py --max-dollars 0.40 --max-dollars inf")
+    assert deny_inf is not None
+    deny_var, _ = eval_agy("modal run bots/modal_ppo.py --max-dollars 0.40 --max-dollars $CAP")
+    assert deny_var is not None
+    deny_pos1, _ = eval_agy('modal run bots/modal_ppo.py --max-dollars "$1"')
+    assert deny_pos1 is not None
+    receipt_path.write_text(json.dumps(base_rcpt), encoding="utf-8")
+
+    # 2. Positive control: embedded null, empty, stub, overflow, loosened threshold, or confounded data_audit DENIES at $1.50!
+    for bad_da, expected_code in (
+        (None, "DATA_AUDIT_EMPTY"),
+        ({}, "DATA_AUDIT_EMPTY"),
+        ({"teacher_ceiling": None}, "DATA_AUDIT_EMPTY"),
+        ({"regime_validity": "REGIME_BOUND"}, "DATA_AUDIT_INCOMPLETE"),
+        ({"stream_stomp_frac": 0.10}, "DATA_AUDIT_INCOMPLETE"),
+        (
+            {
+                "teacher_ceiling": 10**400,
+                "stream_stomp_frac": 0.10,
+                "feature_support": {"x": 0.2},
+                "prior_anchor": "N/A: pure BC without KL anchor",
+            },
+            "DATA_AUDIT_INVALID",
+        ),
+        (
+            {
+                "teacher_ceilings": {"warrior_mri": "3/17"},
+                "target_eval_bars": {"warrior_mri": "8/17"},
+                "stream_stomp_frac": 0.37,
+                "max_stomp_frac": 1.0,
+                "feature_support": {"cast": 0.2},
+                "prior_anchor": {
+                    "kl_coef": 0.02,
+                    "anchor_cell_wr": {"wvr": 0.266},
+                    "online_cell_wr": {"wvr": 0.50},
+                    "has_ema_or_self_distill_control": "false",
+                },
+            },
+            "DATA_PRIOR_ANCHOR_CONFOUNDER",
+        ),
+    ):
+        receipt_path.write_text(json.dumps({**base_rcpt, "data_audit": bad_da}), encoding="utf-8")
+        deny, _ = eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 1.50")
+        assert deny is not None and expected_code in deny, f"expected {expected_code} for {bad_da}, got {deny!r}"
+
+    # 3. Repo manifest opt-in (`require_data_audit_above_dollars: 2.0`) hard-DENIES missing data_audit >$2 or unresolved cap!
+    # Also verify huge 10**400 manifest threshold never triggers OverflowError fail-open!
+    (repo / "tools").mkdir(parents=True, exist_ok=True)
+    (repo / "tools" / "canonical_tools.json").write_text(
+        '{"schema_version": "canonical-tools/1", "require_data_audit_above_dollars": ' + str(10**400) + ', "tools": []}',
+        encoding="utf-8",
+    )
+    receipt_path.unlink()
+    assert eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 5.00")[0] is not None
+    receipt_path.write_text(json.dumps(base_rcpt), encoding="utf-8")
+
+    (repo / "tools" / "canonical_tools.json").write_text(
+        json.dumps({"schema_version": "canonical-tools/1", "require_data_audit_above_dollars": 2.0, "tools": []}),
+        encoding="utf-8",
+    )
+    receipt_path.write_text(json.dumps(base_rcpt), encoding="utf-8")
+    assert eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 2.00") == (None, None)
+    for strict_cmd in (
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 2.50",
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars=$CAP",
+        'modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars "$1"',
+        "modal run bots/modal_ppo.py --run-id cfg_wave4c",
+    ):
+        deny_req, _ = eval_agy(strict_cmd)
+        assert deny_req is not None and "data_audit is required" in deny_req, f"expected hard deny for {strict_cmd}"
+
+    # 4. Negative control A: run_purpose='substrate_fix' ALLOWS repair while surfacing visible DATA-AUDIT ADVISORY (never silent)!
+    fix_da = {
+        "run_purpose": "substrate_fix",
+        "fix_target": "Retrain warrior_teacher_v3 and rebalance WvM pool",
+        "teacher_ceilings": {"warrior_mri": "3/17"},
+        "target_eval_bars": {"warrior_mri": "8/17"},
+        "stream_stomp_frac": 0.37,
+        "feature_support": "N/A: teacher retrain keeps current features",
+        "prior_anchor": "N/A: pure BC without prior KL anchor",
+    }
+    receipt_path.write_text(json.dumps({**base_rcpt, "data_audit": fix_da}), encoding="utf-8")
+    fix_deny, fix_adv = eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 5.00")
+    assert fix_deny is None
+    assert fix_adv is not None and "SUBSTRATE_FIX_EXEMPT" in fix_adv
+
+    # 5. Negative control B: clean complete data_audit ALLOWS paid > $2.00 contrast with zero advisory!
+    clean_da = {
+        "teacher_ceilings": {"warrior_mri": "14/17"},
+        "target_eval_bars": {"warrior_mri": "10/17"},
+        "stream_stomp_frac": 0.12,
+        "feature_support": {"cast_spell_density": {"density": 0.18}},
+        "action_support": {"ground_target": {"offered_wakes": 200, "reachable": True}},
+        "prior_anchor": {
+            "kl_coef": 0.02,
+            "anchor_cell_wr": {"wvr": 0.48},
+            "online_cell_wr": {"wvr": 0.52},
+        },
+        "regime_validity": "REGIME_BOUND",
+    }
+    receipt_path.write_text(json.dumps({**base_rcpt, "data_audit": clean_da}), encoding="utf-8")
+    assert eval_agy("modal run bots/modal_ppo.py --run-id cfg_wave4c --max-dollars 5.00") == (None, None)
+
+
