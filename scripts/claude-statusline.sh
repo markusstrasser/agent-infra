@@ -42,7 +42,13 @@ render_w=$(echo "$input" | jq -r '.render_width_chars // empty' 2>/dev/null)
 
 project=$(basename "$workspace")
 pct_int=${pct:-0}
-current_tokens=$(( pct_int * ctx_size / 100 ))
+# used_percentage is measured against the auto-compact window (e.g. 400K), not
+# context_window_size (e.g. 1M), so tokens come from total_input_tokens and the
+# displayed denominator is the window the percentage refers to.
+current_tokens=$(echo "$input" | jq -r '.context_window.total_input_tokens // 0' | cut -d. -f1)
+pct_raw=$(echo "$input" | jq -r '.context_window.used_percentage // 0')
+compact_window=$(awk -v t="$current_tokens" -v p="$pct_raw" -v w="$ctx_size" \
+  'BEGIN { if (p > 0 && t > 0) printf "%d", int(t * 100 / p / 10000 + 0.5) * 10000; else print w }')
 
 CONF="$HOME/.claude/cockpit.conf"
 # shellcheck disable=SC1090
@@ -77,7 +83,7 @@ bar=""; (( filled > 0 )) && bar=$(printf '%0.s▓' $(seq 1 $filled))
 (( empty > 0 )) && bar+=$(printf '%0.s░' $(seq 1 $empty))
 
 in_k=$(cockpit_fmt_k "$current_tokens")
-ctx_k=$(cockpit_fmt_k "$ctx_size")
+ctx_k=$(cockpit_fmt_k "$compact_window")
 cost_fmt=$(printf '$%.2f' "$cost")
 
 cost_vel=""; cost_alert=0
