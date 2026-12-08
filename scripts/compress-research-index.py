@@ -11,7 +11,6 @@ Usage:
     uv run python3 scripts/compress-research-index.py             # dry-run meta
     uv run python3 scripts/compress-research-index.py --write      # overwrite meta
     uv run python3 scripts/compress-research-index.py --project ~/Projects/personal
-    uv run python3 scripts/compress-research-index.py --project ~/Projects/genomics
 """
 
 from __future__ import annotations

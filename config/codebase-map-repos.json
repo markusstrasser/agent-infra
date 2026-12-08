@@ -15,12 +15,6 @@
       "source_dirs": ["src"],
       "compact": false
     },
-    "genomics": {
-      "root": "~/Projects/genomics",
-      "source_dirs": ["scripts"],
-      "compact": true,
-      "extra_gitignore": ["docs/codebase-map.md"]
-    },
     "personal": {
       "root": "~/Projects/personal",
       "source_dirs": [

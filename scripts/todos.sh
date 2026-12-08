@@ -10,7 +10,7 @@ PROJECTS=(
     "$HOME/Projects/agent-infra"
     "$HOME/Projects/intel"
     "$HOME/Projects/personal"
-    "$HOME/Projects/genomics"
+    "$HOME/Projects/genome-engine"
     "$HOME/Projects/skills"
     "$HOME/Projects/sean"
 )

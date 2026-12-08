@@ -14,7 +14,7 @@ PROJECTS=(
   ~/Projects/agent-infra
   ~/Projects/intel
   ~/Projects/personal
-  ~/Projects/genomics
+  ~/Projects/genome-engine
   ~/Projects/skills
   ~/Projects/research-mcp
 )
