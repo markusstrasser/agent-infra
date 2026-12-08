@@ -278,3 +278,22 @@ def test_indexer_lock_timeout_raises(tmp_path):
                 pass
     finally:
         holder.join(timeout=5.0)
+
+
+def test_readers_work_without_write_access_to_the_store_dir(tmp_path, capsys):
+    """A sandboxed lane cannot create the WAL index beside the store (2026-12-07:
+    every codex dedup lane's `agentlogs search` died at `PRAGMA journal_mode=WAL`).
+    Readers must still answer, through the immutable fallback, and say so."""
+    db_path = _seeded_db(tmp_path)
+    for side in (".db-wal", ".db-shm"):
+        assert not db_path.with_suffix(side).exists()
+    tmp_path.chmod(0o555)
+    try:
+        assert cli_main(["--db", str(db_path), "recent", "-n", "5"]) == 0
+        assert "session_uuid" in capsys.readouterr().out
+        assert cli_main(["--db", str(db_path), "search", "the", "--limit", "3"]) == 0
+        assert cli_main(["--db", str(db_path), "sql", "SELECT COUNT(*) AS n FROM sessions"]) == 0
+        captured = capsys.readouterr()
+        assert "[DEGRADED]" in captured.err
+    finally:
+        tmp_path.chmod(0o755)

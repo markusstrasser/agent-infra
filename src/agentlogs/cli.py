@@ -28,6 +28,7 @@ from pathlib import Path
 from . import __version__
 from .adapters import ADAPTERS
 from .db import DEFAULT_DB_PATH, connect
+from .sqlro import connect_ro
 
 ALL_VENDORS = tuple(ADAPTERS)
 
@@ -427,7 +428,7 @@ def _history_ro():
 
 
 def _search_dbs(args) -> list:
-    dbs = [connect(_resolve_db_path(args))]
+    dbs = [connect_ro(_resolve_db_path(args))]
     if getattr(args, "all", False):
         hist = _history_ro()
         if hist is not None:
@@ -506,7 +507,7 @@ def cmd_show(args) -> int:
     from . import search as se
     from . import show as sh
 
-    db = connect(_resolve_db_path(args))
+    db = connect_ro(_resolve_db_path(args))
     try:
         row = se.get_session(db, args.session)
         if not row and not args.db:
@@ -534,7 +535,7 @@ def cmd_show(args) -> int:
 def cmd_recent(args) -> int:
     from . import search as se
 
-    db = connect(_resolve_db_path(args))
+    db = connect_ro(_resolve_db_path(args))
     try:
         rows = se.recent_sessions(
             db, vendor=args.vendor, project=args.project,
@@ -563,7 +564,7 @@ def cmd_query(args) -> int:
             print(f"  {name}{suffix}")
         return 0
 
-    db = connect(_resolve_db_path(args))
+    db = connect_ro(_resolve_db_path(args))
     try:
         params: dict[str, object] = {}
         for kv in args.param:
@@ -769,7 +770,7 @@ def _fmt_who_row(h) -> dict:
 def cmd_who(args) -> int:
     from . import provenance as pv
 
-    db = connect(_resolve_db_path(args))
+    db = connect_ro(_resolve_db_path(args))
     try:
         fn = pv.history if args.history else pv.who
         try:
@@ -795,7 +796,7 @@ def cmd_who(args) -> int:
 def cmd_whence(args) -> int:
     from . import provenance as pv
 
-    db = connect(_resolve_db_path(args))
+    db = connect_ro(_resolve_db_path(args))
     try:
         sess, rows = pv.whence(db, args.session)
         if args.format == "json":

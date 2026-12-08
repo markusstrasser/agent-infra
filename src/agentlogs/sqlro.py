@@ -13,6 +13,7 @@ needs and the schema does not say.
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 
 # Tables an agent queries; the rest (sources, imports, record_refs, ...) are
@@ -38,11 +39,35 @@ Named views (v_*) are prepared joins; `agentlogs query` lists the named queries.
 
 
 def connect_ro(path: Path | str) -> sqlite3.Connection:
-    db = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True, timeout=30.0)
+    """Open the store read-only.
+
+    A WAL reader must create or write the `-shm` index beside the database. A
+    sandboxed agent (codex workspace-write, lanes) cannot write `~/.claude`, so
+    the plain `mode=ro` open fails with "unable to open database file". Then
+    retry with `immutable=1`, which reads the main file without the WAL index:
+    sessions committed since the indexer's last checkpoint are not visible, and
+    the reader says so on stderr.
+    """
+    try:
+        return _open(path, "mode=ro")
+    except sqlite3.OperationalError as error:
+        # The sandbox denial reads "unable to open database file"; a read-only
+        # directory reads "attempt to write a readonly database".
+        if "unable to open" not in str(error) and "readonly" not in str(error):
+            raise
+    print(f"[DEGRADED] {path}: no write access for the WAL index; opened immutable, "
+          "so sessions since the last checkpoint may be missing", file=sys.stderr)
+    return _open(path, "mode=ro&immutable=1")
+
+
+def _open(path: Path | str, params: str) -> sqlite3.Connection:
+    db = sqlite3.connect(f"file:{Path(path)}?{params}", uri=True, timeout=30.0)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("PRAGMA busy_timeout=30000")
     db.execute("PRAGMA trusted_schema=ON")  # the FTS content view needs it
+    db.execute("PRAGMA mmap_size=8589934592")  # same read path as db.connect
+    db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # opens the WAL index now
     return db
 
 
