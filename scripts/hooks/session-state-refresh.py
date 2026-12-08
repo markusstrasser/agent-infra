@@ -305,6 +305,30 @@ def _fmt_delta(seconds: float) -> str:
     return f"{seconds / 86400:.1f}d"
 
 
+def _exhaustion_note(lines: list[str], now: float, reset_ts: float) -> str:
+    """At the last ~24h burn of the current 7d window, warn when the meter hits 100% before it resets."""
+    points = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) < 5 or not parts[3] or parts[4] != f"{reset_ts:.0f}":
+            continue
+        try:
+            points.append((datetime.fromisoformat(parts[0]).timestamp(), float(parts[3])))
+        except ValueError:
+            continue
+    recent = [point for point in points if point[0] >= now - 86400]
+    if len(recent) < 2 or recent[-1][0] - recent[0][0] < 3 * 3600:
+        return ""
+    hours = (recent[-1][0] - recent[0][0]) / 3600
+    burn = (recent[-1][1] - recent[0][1]) / hours
+    if burn <= 0:
+        return ""
+    left = (100 - recent[-1][1]) / burn * 3600
+    if now + left >= reset_ts:
+        return ""
+    return f" [QUOTA-CLIFF: {burn:.1f}%/h over {hours:.0f}h exhausts in ~{_fmt_delta(left)}, before reset]"
+
+
 def _read_claude_meter(now: float) -> str:
     tsv = _cache_dir() / "rate-limits.tsv"
     if not tsv.is_file():
@@ -312,8 +336,8 @@ def _read_claude_meter(now: float) -> str:
     try:
         size = tsv.stat().st_size
         with tsv.open("rb") as fh:
-            if size > 4096:
-                fh.seek(size - 4096)
+            if size > 262144:  # about a day of minute rows, for the 7d burn forecast
+                fh.seek(size - 262144)
                 fh.readline()
             lines = [ln for ln in fh.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
     except OSError:
@@ -343,7 +367,8 @@ def _read_claude_meter(now: float) -> str:
         if reset_ts and now >= reset_ts:
             bits.append(f"{label} reset passed")
         elif reset_ts:
-            bits.append(f"{label}={pct}% (resets in {_fmt_delta(reset_ts - now)})")
+            bits.append(f"{label}={pct}% (resets in {_fmt_delta(reset_ts - now)})"
+                        + (_exhaustion_note(lines, now, reset_ts) if label == "7d" else ""))
         else:
             bits.append(f"{label}={pct}%")
     if not bits:
