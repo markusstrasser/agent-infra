@@ -37,11 +37,6 @@ DEFAULT_ROOTS = {
         PROJECTS_ROOT / "agent-infra" / ".claude" / "skills",
         PROJECTS_ROOT / "agent-infra",
     ),
-    "genomics": SkillRoot(
-        "genomics",
-        PROJECTS_ROOT / "genomics" / ".claude" / "skills",
-        PROJECTS_ROOT / "genomics",
-    ),
     "personal": SkillRoot(
         "personal",
         PROJECTS_ROOT / "personal" / ".claude" / "skills",
@@ -104,10 +99,6 @@ MODULE_SKILLS = {
 }
 
 LENS_SKILLS: set[str] = set()
-
-ALIAS_SKILLS = {
-    "genomics-status",
-}
 
 FORBIDDEN_INTEL_ENTRYPOINTS = {
     "drawdown-context",
@@ -239,33 +230,6 @@ INTEL_LENSES = {
         "position-action-translation",
         "docs/workflows/asset_decision.md",
         "Position-action translation",
-    ),
-}
-
-GENOMICS_LENSES = {
-    "genomics-pipeline.lens.stage-truth-check": (
-        "stage-truth-check",
-        ".claude/skills/genomics-pipeline/SKILL.md",
-    ),
-    "genomics-pipeline.lens.raw-input-preflight": (
-        "raw-input-preflight",
-        ".claude/skills/genomics-pipeline/SKILL.md",
-    ),
-    "genomics-pipeline.lens.sample-readiness": (
-        "sample-readiness",
-        ".claude/skills/genomics-pipeline/SKILL.md",
-    ),
-    "genomics-pipeline.lens.publish-contract-verification": (
-        "publish-contract-verification",
-        ".claude/skills/genomics-pipeline/SKILL.md",
-    ),
-    "genomics-pipeline.lens.modal-live-state-truth": (
-        "modal-live-state-truth",
-        ".claude/skills/genomics-pipeline/SKILL.md",
-    ),
-    "genomics-pipeline.lens.primary-vcf-interval-query-proof": (
-        "primary-vcf-interval-query-proof",
-        ".claude/skills/genomics-pipeline/SKILL.md",
     ),
 }
 
@@ -502,8 +466,6 @@ def infer_category(name: str) -> str:
         return "module"
     if name in LENS_SKILLS:
         return "lens"
-    if name in ALIAS_SKILLS:
-        return "alias"
     return "workflow"
 
 
@@ -615,9 +577,6 @@ def planned_objects_for(root: SkillRoot) -> list[SkillObject]:
             )
         for suffix, (name, path, anchor) in INTEL_LENSES.items():
             objects.append(_virtual_object(root, suffix, "LensDoc", name, path, "lens", "asset-decision", content_anchor=anchor))
-    elif root.project == "genomics":
-        for suffix, (name, path) in GENOMICS_LENSES.items():
-            objects.append(_virtual_object(root, suffix, "LensDoc", name, path, "lens", "genomics-pipeline"))
     elif root.project == "personal":
         for suffix, (name, path) in PHENOME_ROLE_AGENTS.items():
             objects.append(_virtual_object(root, suffix, "RoleAgentContract", name, path, "role-agent", "phenome"))

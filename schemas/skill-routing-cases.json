@@ -47,12 +47,5 @@
     "prompt": "evaluate NVDA standalone and ignore portfolio context",
     "expected_visible": ["intel:skill.asset-decision"],
     "expected_planned": ["intel:asset-decision.lens.standalone-suppression"]
-  },
-  {
-    "id": "genomics-status",
-    "project": "genomics",
-    "prompt": "what is running in genomics",
-    "expected_visible": ["genomics:skill.genomics-pipeline"],
-    "expected_planned": ["genomics:genomics-pipeline.lens.modal-live-state-truth"]
   }
 ]
