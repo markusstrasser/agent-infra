@@ -2,7 +2,7 @@
 """session-state-refresh.py — compact runtime state refresher + peer inbox drain.
 
 Combats late-session context rot (64% steering tax past Turn 60 in 2026-11-19..12-03
-audit), 14.1% repeated model/quota routing nudges, and 13% manual copy-paste between
+audit), 14.1% repeated model routing nudges, and 13% manual copy-paste between
 peer sessions across agy, Claude Code, and Codex.
 
 What it emits (only what is present & relevant; typically ~120-250 tokens):
@@ -10,18 +10,19 @@ What it emits (only what is present & relevant; typically ~120-250 tokens):
                        standing auth, spend cap, graveyard of ruled-out ideas, active
                        ledger path). Preserves Graveyard / Next Priorities tail blocks
                        when truncating oversized files.
-  2. Live Seats/Quota — 2-line runtime card from `~/.claude/cache/rate-limits.tsv`,
-                       today's `llmx-spend-cap-refused-<date>`, and installed CLI
-                       seats in `~/.claude/cache/llmx-routing.json`.
+  2. Live Seats      — 1-line runtime card from installed CLI seats in
+                       `~/.claude/cache/llmx-routing.json` (plus today's metered API
+                       `$10/day` cap notice if hit). Subscription quota percentages
+                       are intentionally omitted so agents never ration around them.
   3. Peer Inbox      — unread messages from `~/.claude/inbox/<project>/broadcast.jsonl`
                        and `~/.claude/inbox/<project>/<sid8>.jsonl` (append-only,
                        per-session offset cursor, never echoes own sender).
 
 Cadence:
-  - `SessionStart` / `PostCompact`: emit Mission State + Live Seats/Quota + any unread Inbox.
+  - `SessionStart` / `PostCompact`: emit Mission State + Live Seats + any unread Inbox.
   - `UserPromptSubmit` / `PreInvocation`:
       * ALWAYS drain unread peer inbox messages immediately.
-      * Re-emit Mission State + Live Seats/Quota every N user turns (default 15,
+      * Re-emit Mission State + Live Seats every N user turns (default 15,
         override via `SESSION_STATE_REFRESH_EVERY`), OR immediately whenever
         `.claude/mission-state.md` mtime changed since last injection.
       * Silent (`{}`) on ordinary in-between turns when nothing is unread/changed.
@@ -34,7 +35,7 @@ Also ships 1-command CLI writers for peer inbox notes and mid-turn STOP files:
 Stdlib-only, zero-LLM, <20ms, fail-open (Constitution P10).
 """
 # Gov-ID: hook:session-state-refresh
-# goal: keep mission-state, live model quota/seats, and peer messages fresh across long sessions
+# goal: keep mission-state, installed model seats, and peer messages fresh across long sessions
 # verifier: scripts/hooks/test_session_state_refresh.py
 # blast_radius: shared
 from __future__ import annotations
@@ -295,87 +296,6 @@ def _read_mission_state(root: Path | None) -> tuple[str, float]:
     return "\n".join(parts), mtime
 
 
-def _fmt_delta(seconds: float) -> str:
-    if seconds <= 0:
-        return "now"
-    if seconds < 3600:
-        return f"{round(seconds / 60)}m"
-    if seconds < 86400:
-        return f"{seconds / 3600:.1f}h"
-    return f"{seconds / 86400:.1f}d"
-
-
-def _exhaustion_note(lines: list[str], now: float, reset_ts: float) -> str:
-    """At the last ~24h burn of the current 7d window, warn when the meter hits 100% before it resets."""
-    points = []
-    for line in lines:
-        parts = line.split("\t")
-        if len(parts) < 5 or not parts[3] or parts[4] != f"{reset_ts:.0f}":
-            continue
-        try:
-            points.append((datetime.fromisoformat(parts[0]).timestamp(), float(parts[3])))
-        except ValueError:
-            continue
-    recent = [point for point in points if point[0] >= now - 86400]
-    if len(recent) < 2 or recent[-1][0] - recent[0][0] < 3 * 3600:
-        return ""
-    hours = (recent[-1][0] - recent[0][0]) / 3600
-    burn = (recent[-1][1] - recent[0][1]) / hours
-    if burn <= 0:
-        return ""
-    left = (100 - recent[-1][1]) / burn * 3600
-    if now + left >= reset_ts:
-        return ""
-    return f" [QUOTA-CLIFF: {burn:.1f}%/h over {hours:.0f}h exhausts in ~{_fmt_delta(left)}, before reset]"
-
-
-def _read_claude_meter(now: float) -> str:
-    tsv = _cache_dir() / "rate-limits.tsv"
-    if not tsv.is_file():
-        return ""
-    try:
-        size = tsv.stat().st_size
-        with tsv.open("rb") as fh:
-            if size > 262144:  # about a day of minute rows, for the 7d burn forecast
-                fh.seek(size - 262144)
-                fh.readline()
-            lines = [ln for ln in fh.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
-    except OSError:
-        return ""
-    if not lines:
-        return ""
-    parts = lines[-1].split("\t")
-    if len(parts) < 5:
-        return ""
-    ts_str, p5, r5, p7, r7 = parts[0], parts[1], parts[2], parts[3], parts[4]
-    age_tag = ""
-    try:
-        dt = datetime.fromisoformat(ts_str)
-        age_s = max(0.0, now - dt.timestamp())
-        age_tag = f" ({_fmt_delta(age_s)} ago)"
-    except ValueError:
-        pass
-
-    bits: list[str] = []
-    for label, pct, reset in (("5h", p5, r5), ("7d", p7, r7)):
-        if not pct:
-            continue
-        try:
-            reset_ts = float(reset) if reset else 0.0
-        except ValueError:
-            reset_ts = 0.0
-        if reset_ts and now >= reset_ts:
-            bits.append(f"{label} reset passed")
-        elif reset_ts:
-            bits.append(f"{label}={pct}% (resets in {_fmt_delta(reset_ts - now)})"
-                        + (_exhaustion_note(lines, now, reset_ts) if label == "7d" else ""))
-        else:
-            bits.append(f"{label}={pct}%")
-    if not bits:
-        return ""
-    return f"Claude sub meter: {', '.join(bits)}{age_tag}"
-
-
 def _read_seats_card(now: float) -> str:
     cache = _cache_dir()
     lines: list[str] = []
@@ -400,10 +320,6 @@ def _read_seats_card(now: float) -> str:
     if not installed or "agy-cli" in installed:
         seats.append("coord/breakthrough=gemini-4-neon")
     lines.append("Seats ($0 sub via llmx; /model-guide): " + " | ".join(seats))
-
-    meter = _read_claude_meter(now)
-    if meter:
-        lines.append(meter)
 
     today = datetime.fromtimestamp(now, tz=UTC).strftime("%Y-%m-%d")
     today_local = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
@@ -547,7 +463,7 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
             sections.append(f"MISSION STATE ({tag}.claude/mission-state.md):\n{mission_text}")
         seats = _read_seats_card(now_ts)
         if seats:
-            sections.append(f"RUNTIME SEATS & QUOTA:\n{seats}")
+            sections.append(f"RUNTIME SEATS:\n{seats}")
         if not is_start and state["turns"] >= 45 and state["turns"] % 15 == 0:
             sections.append(
                 f"SESSION HYGIENE (turn {state['turns']}): context has compacted or grown deep — "

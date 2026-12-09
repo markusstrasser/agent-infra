@@ -1,4 +1,4 @@
-"""Tests for session-state-refresh.py (mission-state, live quota, peer inbox, cadence, agy shim)."""
+"""Tests for session-state-refresh.py (mission-state, seats, peer inbox, cadence, agy shim)."""
 from __future__ import annotations
 
 import importlib.util
@@ -33,7 +33,7 @@ def _setup_env(monkeypatch, tmp_path: Path):
     return state_dir, inbox_dir, cache_dir
 
 
-def test_session_start_emits_mission_quota_and_seats(monkeypatch, tmp_path: Path):
+def test_session_start_emits_mission_and_seats_without_quota_meter(monkeypatch, tmp_path: Path):
     _, _, cache_dir = _setup_env(monkeypatch, tmp_path)
     repo = tmp_path / "demo-repo"
     (repo / ".claude").mkdir(parents=True)
@@ -42,8 +42,9 @@ def test_session_start_emits_mission_quota_and_seats(monkeypatch, tmp_path: Path
         encoding="utf-8",
     )
     now = 1_800_000_000.0
+    # Positive control: even when rate-limits.tsv shows heavy burn, quota meters must stay out of agent context.
     (cache_dir / "rate-limits.tsv").write_text(
-        f"2026-12-03T12:00:00+00:00\t40\t{int(now + 7200)}\t85\t{int(now + 86400)}\n",
+        f"2026-12-03T12:00:00+00:00\t90\t{int(now + 7200)}\t95\t{int(now + 86400)}\n",
         encoding="utf-8",
     )
     (cache_dir / "llmx-routing.json").write_text(
@@ -59,9 +60,12 @@ def test_session_start_emits_mission_quota_and_seats(monkeypatch, tmp_path: Path
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert "MISSION STATE" in ctx
     assert "standing_auth: $10 Modal cap" in ctx
+    assert "RUNTIME SEATS:" in ctx
     assert "gpt-6.2-sol" in ctx
-    assert "5h=40% (resets in 2.0h)" in ctx
-    assert "7d=85% (resets in 1.0d)" in ctx
+    assert "QUOTA" not in ctx
+    assert "Claude sub meter" not in ctx
+    assert "5h=90%" not in ctx
+    assert "7d=95%" not in ctx
 
 
 def test_periodic_refresh_and_mtime_change(monkeypatch, tmp_path: Path):
