@@ -121,3 +121,20 @@ def test_shrink_report_counts_only_verdicts(monkeypatch, tmp_path):
     assert "(declares a verifier): **3**" in section
     assert "returned a verdict this run: **1**" in section
     assert section.count("no runnable goal grader") == 2
+
+
+def test_report_shows_active_log_only_and_hides_expired(monkeypatch, tmp_path):
+    import json as _json
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    now = _dt.now(_tz.utc)
+    p = tmp_path / "lo.json"
+    p.write_text(_json.dumps({
+        "live-gate": (now + _td(days=3)).isoformat(),
+        "dead-gate": (now - _td(minutes=1)).isoformat(),
+    }))
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(p))
+    active = gov.hook_log_only_active()
+    assert set(active) == {"live-gate"}
+    md = "\n".join(gov.render_log_only(active))
+    assert "live-gate" in md and "dead-gate" not in md
+    assert gov.render_log_only({}) == []

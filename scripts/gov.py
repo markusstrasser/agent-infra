@@ -379,6 +379,18 @@ def build_projection(artifacts: list[dict]) -> sqlite3.Connection:
 
 
 # ── Report assembly ───────────────────────────────────────────────────────────
+def hook_log_only_active() -> dict:
+    """Active operator log-only switches (skills/hooks/hook_log_only.py); {} on any error."""
+    try:
+        path = Path.home() / "Projects" / "skills" / "hooks" / "hook_log_only.py"
+        spec = importlib.util.spec_from_file_location("hook_log_only", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod.active()
+    except Exception:
+        return {}
+
+
 def build_report(days: int, write_snapshot: bool) -> dict:
     artifacts = collect_artifacts()
     build_projection(artifacts).close()  # prove the join path works; discard
@@ -412,6 +424,7 @@ def build_report(days: int, write_snapshot: bool) -> dict:
         "corrections": corrections,
         "reasoning_signals": reasoning_signals(days),
         "steer_linkage": steer_linkage,
+        "hook_log_only": hook_log_only_active(),
         "coverage_note": gov_invariants.coverage_note() if gov_invariants else "",
     }
 
@@ -443,6 +456,15 @@ def render_shrink(sh: dict) -> list[str]:
     return L
 
 
+def render_log_only(lo: dict) -> list[str]:
+    """Short section, only when a log-only switch is active, so it cannot be forgotten."""
+    if not lo:
+        return []
+    L = ["## Hooks in log-only (operator off-window)"]
+    L += [f"- `{name}` until {exp}" for name, exp in sorted(lo.items())]
+    return L + [""]
+
+
 def render_md(rep: dict) -> str:
     L: list[str] = []
     L.append(f"# Governance Report — last {rep['days']}d")
@@ -456,6 +478,8 @@ def render_md(rep: dict) -> str:
              f"({s['hooks_annotated']} hooks)")
     L.append(f"- Trend: **{rep['trend']}**")
     L.append("- Telos check: corpus should trend ▼ as model IQ rises while eval pass-rate holds.\n")
+
+    L.extend(render_log_only(rep.get("hook_log_only") or {}))
 
     L.append("## Contradiction invariants")
     L.append(f"_{rep['coverage_note']}_\n")

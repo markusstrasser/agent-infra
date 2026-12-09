@@ -619,6 +619,11 @@ hook-decay *args:
 gov-report *args:
     uv run python3 scripts/gov.py report {{args}}
 
+# Operator log-only switch for advisory/rewrite hooks (blocks ignore it; max 14d) — set/clear/list/check
+[group('epistemic')]
+hook-log-only *args:
+    uv run --no-project python3 ~/Projects/skills/hooks/hook_log_only.py {{args}}
+
 # Behavioral harness A/B smoke — steer-mining cases, harness-steer arms (v0; fork-B = cursor-agent replay)
 behavioral-harness-smoke *args:
     uv run python3 scripts/behavioral_harness_replay.py {{args}}

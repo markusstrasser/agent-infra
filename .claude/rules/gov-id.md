@@ -24,6 +24,11 @@ Goals + verifiers are durable; rules are not. Telos: the governance corpus
 **shrinks** as IQ rises. Report: `just gov-report` (read-only; markdown/git is
 authoritative — there is no governance DB).
 
+To run an off-window, the operator sets `just hook-log-only set <name> --days 7`
+(max 14), then measures the hook's goal grader over that period. The switch
+expires on its own and `just gov-report` lists it while active. It only silences
+rewrites and advisories (logged as `log-only`); a gate result that blocks ignores it.
+
 ## The Gov-ID block
 
 Markdown rule files — HTML comment after the `# Title`:
