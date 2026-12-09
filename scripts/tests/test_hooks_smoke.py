@@ -134,3 +134,35 @@ def test_interpreter_check_flags_old_python(monkeypatch):
     assert hooks_smoke.interpreter_check().status == "fail"
     Proc.stdout = "3.14\n"
     assert hooks_smoke.interpreter_check().status == "pass"
+
+
+def _run_parallel(settings: Path, jobs: str) -> tuple[list[dict], int]:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "hooks_smoke.py"), "--settings-file", str(settings),
+         "--project-only", "--json", "--timeout", "1", "--jobs", jobs],
+        capture_output=True, text=True,
+    )
+    return json.loads(proc.stdout), proc.returncode
+
+
+def test_timeout_that_clears_alone_is_load_timeout(tmp_path):
+    """Slow only on its first run (a busy pool), fast alone: reported, not a gate failure."""
+    marker = tmp_path / "ran-once"
+    hook = tmp_path / "slow-once.sh"
+    hook.write_text(f"#!/usr/bin/env bash\nif [ -f {marker} ]; then exit 0; fi\ntouch {marker}\nsleep 3\n")
+    hook.chmod(0o755)
+    results, rc = _run_parallel(write_settings(tmp_path, str(hook)), "2")
+    row = next(r for r in results if r["command"] == str(hook))
+    assert row["status"] == "load_timeout" and "alone it finished" in row["problem"]
+    assert rc == 0
+
+
+def test_hook_that_hangs_alone_still_fails(tmp_path):
+    """Positive control: a hook that is slow every time must keep failing the gate."""
+    hook = tmp_path / "always-slow.sh"
+    hook.write_text("#!/usr/bin/env bash\nsleep 3\n")
+    hook.chmod(0o755)
+    results, rc = _run_parallel(write_settings(tmp_path, str(hook)), "2")
+    row = next(r for r in results if r["command"] == str(hook))
+    assert row["status"] == "fail" and row["returncode"] == 124
+    assert rc == 1

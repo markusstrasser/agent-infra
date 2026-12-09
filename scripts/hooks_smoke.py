@@ -41,6 +41,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -101,11 +102,12 @@ class SmokeResult:
     matcher: str
     command: str
     returncode: int
-    status: str  # pass | intentional_block | async_timeout | leak (report-only) | fail
+    status: str  # pass | intentional_block | async_timeout | load_timeout | leak (report-only) | fail
     problem: str | None = None
     stdout: str = ""
     stderr: str = ""
     rewrote: bool = False
+    seconds: float | None = None
 
 
 def check_updated_input(tool_name: str, stdout: str) -> tuple[bool, str | None]:
@@ -324,6 +326,7 @@ def run_hook(
             ),
         }
     )
+    started = time.monotonic()
     try:
         proc = subprocess.run(
             command,
@@ -344,7 +347,9 @@ def run_hook(
             f"timeout after {timeout:g}s" + (" (async hook — not a production hazard)" if is_async else ""),
             stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
             stderr=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
+            seconds=round(time.monotonic() - started, 2),
         )
+    seconds = round(time.monotonic() - started, 2)
 
     status, problem = "pass", None
     death = DEATH_RE.search(stderr or "")
@@ -376,8 +381,35 @@ def run_hook(
 
     return SmokeResult(
         hook.source, hook.event, hook.matcher, hook.command,
-        returncode, status, problem, stdout.strip()[:500], stderr.strip()[:500], rewrote,
+        returncode, status, problem, stdout.strip()[:500], stderr.strip()[:500], rewrote, seconds,
     )
+
+
+def recheck_timeouts(
+    hooks: list[HookRef], results: list[SmokeResult], tmp: Path, timeout: float,
+    async_hooks: set[tuple[str, str]], jobs: int,
+) -> list[SmokeResult]:
+    """Run each hook that timed out in the parallel pool once more, alone.
+
+    A hook that also times out alone keeps its failure. One that finishes alone
+    timed out only because the pool and the machine were busy: it becomes
+    load_timeout, reported with both timings and the load average, and does not
+    fail the gate. Without this the gate's verdict depended on machine load."""
+    out = list(results)
+    for i, (hook, r) in enumerate(zip(hooks, results)):
+        if r.status != "fail" or r.returncode != 124 or jobs <= 1:
+            continue
+        alone = run_hook(hook, tmp, timeout, async_hooks)
+        if alone.status in ("fail", "async_timeout"):
+            continue
+        load = ", ".join(f"{x:.1f}" for x in os.getloadavg())
+        out[i] = SmokeResult(
+            r.source, r.event, r.matcher, r.command, 0, "load_timeout",
+            f"timed out after {timeout:g}s with {jobs} hooks in parallel (load {load}); "
+            f"alone it finished in {alone.seconds}s with status {alone.status}",
+            alone.stdout, alone.stderr, alone.rewrote, alone.seconds,
+        )
+    return out
 
 
 def case_payload(tool_name: str, tool_input: dict[str, Any], tmp: Path) -> dict[str, Any]:
@@ -499,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         before = {r: porcelain(r) for r in real_roots}
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             results = list(pool.map(lambda h: run_hook(h, tmp, args.timeout, async_hooks), hooks))
+        results = recheck_timeouts(hooks, results, tmp, args.timeout, async_hooks, args.jobs)
         full_set = not (args.settings_file or args.repo or args.project_only or args.event)
         results.extend(run_rewrite_cases(hooks, tmp, args.timeout, async_hooks, args.jobs, full_set))
         results.append(interpreter_check())
@@ -536,6 +569,9 @@ def main(argv: list[str] | None = None) -> int:
         for r in results:
             if r.status == "leak":
                 print(f"\n[LEAK] {r.source}\n  {r.problem}")
+                continue
+            if r.status == "load_timeout":
+                print(f"\n[SLOW UNDER LOAD] {r.event} {r.matcher}\n  command: {r.command[:200]}\n  {r.problem}")
                 continue
             if r.status != "fail":
                 continue
