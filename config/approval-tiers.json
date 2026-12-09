@@ -113,7 +113,8 @@
       "description": "Parse-once hook-fleet dispatchers (2026-07-13) \u2014 each aggregates a full gate fleet incl. blockers; parity oracles live beside each impl",
       "hooks": [
         "pretool-bash-dispatch.py",
-        "pretool-universal-dispatch.py"
+        "pretool-universal-dispatch.py",
+        "pretool-repl-shell-gate.py"
       ]
     },
     {
