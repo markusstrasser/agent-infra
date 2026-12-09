@@ -2,6 +2,8 @@
 
 Read when implementing or evaluating hooks. Current fail-open/fail-closed boundaries remain in CLAUDE.md. Inventory and vendor details below are historical context; use just orient and current vendor docs for current state.
 
+- **Default to no hook (operator, 2026-12-09).** Do not add or keep a hook for behavior a frontier model already has from training (Opus 5.5, GPT-6.2 Astra, Gemini 4 Neon): verifying its own work, stopping to ask, pacing, re-reading, zooming out, honesty nudges. A hook earns its place only when it supplies something the model cannot know (a domain fact, a local path or incident, the clock, another session's state), guards a safety boundary (secrets, spend, protected data, irreversible or shared-state actions), or applies a mechanical fix the model would otherwise repeat by hand. When in doubt, leave the model unconstrained.
+
 - **Four hook types:** `command` (bash), `prompt` (Haiku LLM call ~$0.001), `agent` (multi-turn subagent), `http` (POST). Use deterministic command hooks for concrete invariants; use prompt hooks for semantic judgment calls (unsourced claims, unverified completion).
 - Fail open unless blocking is clearly worth it. All prompt hooks wrapped with 3-10s timeout.
 - `trap 'exit 0' ERR` swallows `exit 2` from Python — disable trap before critical Python calls.
