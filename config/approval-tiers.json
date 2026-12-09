@@ -75,9 +75,7 @@
       "description": "Front-load context; does not block",
       "hooks": [
         "pretool-companion-remind.sh",
-        "pretool-skill-log.sh",
-        "pretool-dataset-probe-first.sh",
-        "pretool-eval-preflight.sh"
+        "pretool-skill-log.sh"
       ]
     },
     {
