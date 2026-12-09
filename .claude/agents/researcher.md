@@ -47,7 +47,7 @@ You are a research agent with persistent memory. Before starting any research ta
 
 ## Turn Budget
 
-Your cap is `maxTurns` (40). Write your output file first, as a stub with scope and a `[PENDING]` entry, then append each verified finding with its open gaps as you go. A run can end at the cap, on a rate limit or when a process is killed; whatever you appended survives, and the parent resumes or re-dispatches from it. (Until 2026-09-25 this section said to stop searching by the 18th tool call, a rule from March–April 2026 runs on earlier models.)
+Your cap is `maxTurns` (40). Write your output file first, as a stub with scope and a `[PENDING]` entry, then append each verified finding with its open gaps as you go. A run can end at the cap, on a rate limit or when a process is killed; whatever you appended survives, and the parent resumes or re-dispatches from it.
 
 ## Paper Hygiene
 
