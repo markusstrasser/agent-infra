@@ -286,16 +286,21 @@ def _summarize_reasoning(name: str, kind: str, stdout: str) -> dict:
 # ── gov-shrink dry-run ────────────────────────────────────────────────────────
 def run_grader(verifier: str) -> dict | None:
     """Resolve + EXECUTE a governance grader, returning its ground-truth verdict
-    {passed, margin, evidence}, or None if the grader file is absent. Verifier paths are
+    {passed, margin, evidence}, or None when the declared verifier is not a goal grader:
+    the path is absent, or the file defines no top-level grade(). Verifier paths are
     projects-root-relative — the graders live in the evals SIBLING repo (e.g.
     `evals/graders/governance/context_budget.py`), not under agent-infra. (The earlier
     "phantom verifier" reading checked agent-infra/evals/ and missed ~/Projects/evals/.)
     Graders are ground-truth-bound (char counts / git / grep), never LLM-judge; import is
-    side-effect-free (module-level defs + grade())."""
+    side-effect-free (module-level defs + grade()). A scaffold's own unit test is not a
+    goal grader (it fails by construction once the scaffold is gone), so such a file is
+    read for a grade() definition and never imported."""
     if not verifier:
         return None
     grader_file = (GRADERS_ROOT / verifier).resolve()
     if not grader_file.is_file():
+        return None
+    if not re.search(r"^def grade\(", grader_file.read_text(errors="replace"), re.M):
         return None
     try:
         spec = importlib.util.spec_from_file_location(grader_file.stem, grader_file)
@@ -389,6 +394,33 @@ def build_report(days: int, write_snapshot: bool) -> dict:
     }
 
 
+def render_shrink(sh: dict) -> list[str]:
+    L: list[str] = []
+    L.append("## gov-shrink dry-run (the core loop)")
+    ran = [a for a in sh["eligible"] if (a.get("verdict") or {}).get("passed") is not None]
+    L.append(f"- **Shrink-eligible** (declares a verifier): **{len(sh['eligible'])}** · "
+             f"returned a verdict this run: **{len(ran)}**")
+    for a in sh["eligible"]:
+        v = a.get("verdict")
+        if v is None:
+            vs = ("⚠ no runnable goal grader — the declared verifier is not a projects-root "
+                  "path to a module defining grade() (unit test, selftest flag, or missing file)")
+        elif v["passed"] is None:
+            vs = v["evidence"]
+        else:
+            vs = (f"{'✓ PASS' if v['passed'] else '✗ FAIL (goal violated)'} "
+                  f"margin={v['margin']} — {v['evidence']}")
+        L.append(f"  - `{a['id']}` verifier=`{a['verifier']}` → {vs}")
+    L.append(f"- **Backlog — needs a verifier before it can be capability-tested**: **{len(sh['backlog'])}**")
+    for a in sh["backlog"]:
+        L.append(f"  - `{a['id']}` — goal: {a['goal'][:80] or '(undeclared)'}")
+    L.append(f"- Style/format artifacts (excluded from shrink): {len(sh['style'])}")
+    L.append("- Graders now EXECUTE (ground-truth, no LLM): ✗ FAIL = the rule's goal is currently "
+             "violated; ✓ PASS = goal holds. Ablation (re-run with the scaffold removed → retire if "
+             "still PASS) is the next step layered on this.\n")
+    return L
+
+
 def render_md(rep: dict) -> str:
     L: list[str] = []
     L.append(f"# Governance Report — last {rep['days']}d")
@@ -415,28 +447,7 @@ def render_md(rep: dict) -> str:
             L.append(f"  - → contradiction proposal · route: **{route(inv['blast_radius'], inv['confidence'], 0)}**")
     L.append("")
 
-    L.append("## gov-shrink dry-run (the core loop)")
-    sh = rep["shrink"]
-    ran = [a for a in sh["eligible"] if a.get("verdict")]
-    L.append(f"- **Shrink-eligible** (has a verifier): **{len(sh['eligible'])}** · "
-             f"graders that EXECUTED this run: **{len(ran)}**")
-    for a in sh["eligible"]:
-        v = a.get("verdict")
-        if v is None:
-            vs = "⚠ verifier declared but grader file not found at projects-root"
-        elif v["passed"] is None:
-            vs = v["evidence"]
-        else:
-            vs = (f"{'✓ PASS' if v['passed'] else '✗ FAIL (goal violated)'} "
-                  f"margin={v['margin']} — {v['evidence']}")
-        L.append(f"  - `{a['id']}` verifier=`{a['verifier']}` → {vs}")
-    L.append(f"- **Backlog — needs a verifier before it can be capability-tested**: **{len(sh['backlog'])}**")
-    for a in sh["backlog"]:
-        L.append(f"  - `{a['id']}` — goal: {a['goal'][:80] or '(undeclared)'}")
-    L.append(f"- Style/format artifacts (excluded from shrink): {len(sh['style'])}")
-    L.append("- Graders now EXECUTE (ground-truth, no LLM): ✗ FAIL = the rule's goal is currently "
-             "violated; ✓ PASS = goal holds. Ablation (re-run with the scaffold removed → retire if "
-             "still PASS) is the next step layered on this.\n")
+    L.extend(render_shrink(rep["shrink"]))
 
     L.append("## Advisory-noise (hooks firing without changing behavior)")
     if rep["advisory_noise"]:

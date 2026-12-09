@@ -76,3 +76,35 @@ def test_intake_same_line_still_works():
 
 def test_intake_no_tag_returns_none():
     assert gov_intake._extract_correction("just a normal prompt with no tag") is None
+
+
+# ── shrink dry-run: only a grade() module yields a verdict ────────────────────
+def _shrink_fixture(monkeypatch, tmp_path):
+    (tmp_path / "good_grader.py").write_text(
+        "def grade(repo):\n    return {'passed': True, 'margin': 1.0, 'evidence': 'ok'}\n")
+    # A scaffold's unit test declared as its verifier: no grade(), and importing it must not happen.
+    (tmp_path / "test_scaffold.py").write_text("raise RuntimeError('imported a unit test')\n")
+    monkeypatch.setattr(gov, "GRADERS_ROOT", tmp_path)
+    base = {"blast_radius": "local", "goal": "g", "path": "x"}
+    return [{**base, "id": "rule:good", "verifier": "good_grader.py"},
+            {**base, "id": "hook:unit", "verifier": "test_scaffold.py"},
+            {**base, "id": "hook:flag", "verifier": "--selftest"}]
+
+
+def test_run_grader_executes_real_grader(monkeypatch, tmp_path):
+    _shrink_fixture(monkeypatch, tmp_path)
+    assert gov.run_grader("good_grader.py")["passed"] is True  # positive control
+
+
+def test_run_grader_rejects_non_grader_without_import(monkeypatch, tmp_path):
+    _shrink_fixture(monkeypatch, tmp_path)
+    assert gov.run_grader("test_scaffold.py") is None
+    assert gov.run_grader("--selftest") is None
+
+
+def test_shrink_report_counts_only_verdicts(monkeypatch, tmp_path):
+    shrink = gov.gov_shrink_dryrun(_shrink_fixture(monkeypatch, tmp_path))
+    section = "\n".join(gov.render_shrink(shrink))
+    assert "(declares a verifier): **3**" in section
+    assert "returned a verdict this run: **1**" in section
+    assert section.count("no runnable goal grader") == 2
