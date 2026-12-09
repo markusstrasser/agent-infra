@@ -21,34 +21,7 @@ blast_radius: local
 Markdown organization rules for agent-readable files. Derived from measured data
 and the Gloaguen et al. AGENTS.md study (wiki summaries: -0.5-3% success, +20% cost).
 
-## 1. File Names ARE the Index
-
-Agents scan with `ls` before reading. Names must be self-describing.
-
-Pattern: `{topic}-{subtopic}.md`
-Bad: `opus-46-action-plan.md` (opaque qualifier)
-Good: `opus-46-skill-routing-adoption.md` (scannable intent)
-
-## 2. When to Index vs Filesystem
-
-| Condition | Use |
-|-----------|-----|
-| Overlapping topics need routing ("consult X not Y") | Index |
-| Descriptive file names + agent has grep | Filesystem alone |
-| Summarizing file contents | Never (that's a wiki article) |
-
-Indexes route; they don't summarize. If the agent needs to read the file anyway,
-the index entry wasted tokens.
-
-## 3. Fat vs Thin Index
-
-- **Thin** (two columns, 8-12 word triggers): default for path-scoped
-  indexes with many entries.
-- **Fat** (3-col markdown table): only for always-loaded routing of <30
-  critical-path files.
-- **No index**: directories with <20 descriptively-named files.
-
-## 4. Auto-Load vs Discoverable
+## 1. Auto-Load vs Discoverable
 
 | Load behavior | Content type | Examples |
 |---------------|-------------|----------|
@@ -58,7 +31,7 @@ the index entry wasted tokens.
 
 Never auto-load verbose descriptions of things the agent can inspect directly.
 
-## 5. Layering Convention
+## 2. Layering Convention
 
 | Layer | Contains | Dedup owner |
 |-------|----------|-------------|
@@ -67,7 +40,7 @@ Never auto-load verbose descriptions of things the agent can inspect directly.
 | Global `rules/` | Operational gotchas (env, routing, git) | Human |
 | Project `rules/` | Domain-specific indexes, checklists | Agent (governed) |
 
-## 6. Measured Baselines
+## 3. Measured Baselines
 
 Dated always-loaded size measurements live in `docs/context-budget-baselines.md`; re-measure with the command there and append. Every subagent spawn pays the always-loaded set — budget new content against it.
 

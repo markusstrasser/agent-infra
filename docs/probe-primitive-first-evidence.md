@@ -1,6 +1,6 @@
 # Probe the primitive axis first: evidence
 
-Moved verbatim from `.claude/rules/probe-primitive-first.md` on 2026-11-11 so the
+The rule itself was deleted 2026-12-09 as generic reasoning advice. Moved verbatim from `.claude/rules/probe-primitive-first.md` on 2026-11-11 so the
 always-loaded rule carries only the rule and the three-axes table.
 
 ## Evidence
