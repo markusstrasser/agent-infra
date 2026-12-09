@@ -23,7 +23,6 @@
       "Bash(mv ~/.claude/sessions.db ~/.claude/archive/sessions_pre_unification.db)",
       "Bash(mv ~/.claude/runlogs.db ~/.claude/archive/runlogs_pre_unification.db)",
       "Read(//Users/alien/.claude/**)",
-      "Bash(/Users/alien/Projects/skills/hooks/kimi-session-start.sh)",
       "Read(//tmp/.claude/**)",
       "Read(//tmp/**)",
       "Bash(mv ~/Projects/genomics/.claude/skills/neurokit2 ~/Projects/skills/neurokit2)",
