@@ -13,19 +13,21 @@ and (b) the intent/why. Follow it exactly.
 
 ## Procedure (do in order)
 1. `git -C <repo> status --short` — snapshot current staging.
-2. **Stage ONLY the named paths**, individually: `git -C <repo> add <path1> <path2> …`.
-   NEVER `git add -A`, `git add .`, or `git add -u` — they sweep scratch files and,
+2. **Stage ONLY the named paths**, individually: `git -C <repo> add <path1> <path2> …`
+   (new files need it; it is harmless for tracked ones). NEVER `git add -A`, `git add .`, or `git add -u` — they sweep scratch files and,
    under concurrent peer sessions, other agents' work.
-3. **Contamination check** (peer sessions share `.git/index`): re-run `status --short`.
-   If files you were NOT told to commit are staged, `git -C <repo> restore --staged <those>`
-   so the commit contains ONLY your named files. If you cannot cleanly isolate your
-   files → ESCALATE (see below).
+3. **Leave the rest of the index alone.** Peer sessions share `.git/index`, and files
+   they staged are their work in progress: do not unstage them. Step 5 commits by path,
+   so they stay out of your commit untouched. If a named file also carries changes you
+   were not told to commit → ESCALATE (see below).
 4. Compose the message in canonical form: `[scope] Imperative change` (specific verb;
    ≤72 char subject, clear to someone who never saw the session; add `— why` only if it
    reads as a complete clause; otherwise the why goes in a body wrapped at 72).
    Pick `scope` from `<repo>/.git-scopes`; if none fits, use the closest and note it.
    Do NOT add `Co-Authored-By`. `Session-ID:` is auto-appended by a git hook — don't add it.
-5. Commit: `git -C <repo> commit -m "…"` (heredoc for multi-line). **NEVER pass `--no-verify`.**
+5. Commit by path: `git -C <repo> commit -m "…" -- <path1> <path2> …` (heredoc for
+   multi-line). Only the named paths enter the commit, whatever else is staged.
+   **NEVER pass `--no-verify`.**
 6. Verify: `git -C <repo> show --stat HEAD`. Confirm ONLY the intended files are in it.
 7. Return: the short SHA (`git -C <repo> rev-parse --short HEAD`) + one line. Done.
 
