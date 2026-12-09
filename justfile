@@ -224,6 +224,9 @@ harness-eval:
     set -euo pipefail
     echo "=== harness-eval (hooks + drift + prior-context + orient contracts) ==="
     uv run --no-project python3 scripts/hooks_smoke.py --timeout 8
+    # Hook unit tests: smoke only feeds generic payloads, so a hook's own tests rot unseen
+    # (stop-bg-job-liveness had 4 failing for two weeks until 2026-12-09).
+    uv run python3 -m pytest .claude/hooks scripts/hooks -q
     uv run python3 scripts/orient.py --drift
     uv run python3 "$HOME/Projects/skills/hooks/test_userprompt_prior_context.py"
     uv run python3 -m pytest scripts/tests/test_orient.py scripts/tests/test_system_inventory.py -q
