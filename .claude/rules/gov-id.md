@@ -16,7 +16,10 @@ blast_radius: local
 Every governance scaffold (rule, hook) is **temporary** — it earns its place only
 while the model still fails its goal's verifier without it. As model capability
 rises, `gov-shrink` re-runs the verifier with the scaffold removed; if the grader
-still passes, the scaffold was training wheels and is proposed for retirement.
+still passes, the scaffold was training wheels and is proposed for retirement. That
+static ablation (`maintain-tick --subtract --ablate`) only decides scaffolds the grader
+reads, such as rule text; a hook that changes behavior needs its goal grader run over
+a period with the hook off or log-only, which for a shared hook is the operator's call.
 Goals + verifiers are durable; rules are not. Telos: the governance corpus
 **shrinks** as IQ rises. Report: `just gov-report` (read-only; markdown/git is
 authoritative — there is no governance DB).
@@ -44,7 +47,8 @@ Python hooks — comment lines after the module docstring:
 
 - **goal** — what it prevents, one line. If you can't state a goal, it may be theater.
 - **verifier** — a ground-truth-bound grader in `evals/graders/governance/` (never an
-  LLM-judge — leniency bias scales with capability). `null` = not yet capability-testable
+  LLM-judge — leniency bias scales with capability). A scaffold's own unit test is not a
+  verifier: it fails by construction once the scaffold is gone. `null` = not yet capability-testable
   → it's on the generative backlog (write the verifier).
 - **blast_radius** — sets the apply-gate tier:
   - `style` — format/naming; excluded from shrink, never auto-acts.
