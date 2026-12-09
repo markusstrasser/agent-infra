@@ -22,9 +22,9 @@ Cadence:
   - `SessionStart` / `PostCompact`: emit Mission State + Live Seats + any unread Inbox.
   - `UserPromptSubmit` / `PreInvocation`:
       * ALWAYS drain unread peer inbox messages immediately.
-      * Re-emit Mission State + Live Seats every N user turns (default 15,
-        override via `SESSION_STATE_REFRESH_EVERY`), OR immediately whenever
-        `.claude/mission-state.md` mtime changed since last injection.
+      * Re-emit Mission State + Live Seats only when `.claude/mission-state.md`
+        mtime changed since last injection (mission state is re-sent at start,
+        after compaction, and when the file changes).
       * Silent (`{}`) on ordinary in-between turns when nothing is unread/changed.
 
 Also ships 1-command CLI writers for peer inbox notes and mid-turn STOP files:
@@ -51,7 +51,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-DEFAULT_REFRESH_EVERY = 15
 MISSION_MAX_LINES = 45
 MISSION_MAX_CHARS = 2200
 INBOX_MAX_MSGS = 8
@@ -431,11 +430,6 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
     sid8 = sid[:8]
     root, project = _repo_root_and_project(cwd)
 
-    try:
-        interval = max(1, int(os.environ.get("SESSION_STATE_REFRESH_EVERY", str(DEFAULT_REFRESH_EVERY))))
-    except ValueError:
-        interval = DEFAULT_REFRESH_EVERY
-
     state = _load_state(sid8)
     mission_text, mission_mtime = _read_mission_state(root)
     mission_changed = bool(mission_text) and mission_mtime > float(state.get("mission_mtime", 0.0) or 0.0)
@@ -446,10 +440,7 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
         do_refresh = True
     else:
         state["turns"] = int(state.get("turns") or 0) + 1
-        raw_last = state.get("last_refresh_turn")
-        last_refresh = -999 if raw_last is None else int(raw_last)
-        since = state["turns"] - last_refresh
-        do_refresh = mission_changed or (since >= interval)
+        do_refresh = mission_changed
 
     inbox_msgs = _drain_inbox(project, sid8, state["offsets"], now_ts=now_ts)
 
@@ -464,12 +455,6 @@ def handle_payload(env: dict[str, Any], *, now: float | None = None) -> dict[str
         seats = _read_seats_card(now_ts)
         if seats:
             sections.append(f"RUNTIME SEATS:\n{seats}")
-        if not is_start and state["turns"] >= 45 and state["turns"] % 15 == 0:
-            sections.append(
-                f"SESSION HYGIENE (turn {state['turns']}): context has compacted or grown deep — "
-                "re-check standing auth/graveyard above and consider rolling cleanly to a fresh "
-                "checkpointed session at the next milestone."
-            )
 
     if inbox_msgs:
         sections.append(

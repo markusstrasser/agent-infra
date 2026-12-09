@@ -29,7 +29,6 @@ def _setup_env(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("SESSION_STATE_REFRESH_DIR", str(state_dir))
     monkeypatch.setenv("AGENT_INBOX_HOME", str(inbox_dir))
     monkeypatch.setenv("CLAUDE_CACHE_DIR", str(cache_dir))
-    monkeypatch.setenv("SESSION_STATE_REFRESH_EVERY", "5")
     return state_dir, inbox_dir, cache_dir
 
 
@@ -68,7 +67,7 @@ def test_session_start_emits_mission_and_seats_without_quota_meter(monkeypatch, 
     assert "7d=95%" not in ctx
 
 
-def test_periodic_refresh_and_mtime_change(monkeypatch, tmp_path: Path):
+def test_unchanged_mission_state_not_resent_until_mtime_bump(monkeypatch, tmp_path: Path):
     _setup_env(monkeypatch, tmp_path)
     repo = tmp_path / "demo-repo"
     (repo / ".claude").mkdir(parents=True)
@@ -77,23 +76,16 @@ def test_periodic_refresh_and_mtime_change(monkeypatch, tmp_path: Path):
 
     mod = _load_mod()
     base = {"hook_event_name": "UserPromptSubmit", "cwd": str(repo), "session_id": "bbbb2222-xxxx"}
-    # Start emits once
     assert mod.handle_payload({**base, "hook_event_name": "SessionStart"})
-    # Turns 1..4 stay silent
-    for _ in range(4):
+    for _ in range(30):
         assert mod.handle_payload(base) == {}
-    # Turn 5 hits interval=5 -> refreshes
-    r5 = mod.handle_payload(base)
-    assert "MISSION STATE" in r5["hookSpecificOutput"]["additionalContext"]
-    # Turn 6 stays silent
-    assert mod.handle_payload(base) == {}
-    # Mutate mission-state.md with bumped mtime -> Turn 7 emits immediately!
     ms.write_text("standing_auth: $25\n", encoding="utf-8")
     os.utime(ms, (time.time() + 10, time.time() + 10))
-    r7 = mod.handle_payload(base)
-    ctx7 = r7["hookSpecificOutput"]["additionalContext"]
-    assert "UPDATED .claude/mission-state.md" in ctx7
-    assert "standing_auth: $25" in ctx7
+    r = mod.handle_payload(base)
+    ctx = r["hookSpecificOutput"]["additionalContext"]
+    assert "UPDATED .claude/mission-state.md" in ctx
+    assert "standing_auth: $25" in ctx
+    assert mod.handle_payload(base) == {}
 
 
 def test_peer_inbox_delivers_once_and_skips_self_echo(monkeypatch, tmp_path: Path):
