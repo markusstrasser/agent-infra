@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -58,7 +61,13 @@ def _run(monkeypatch, capsys, tmp_path, *, text, jobs, holders, session="sess-ab
     }
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(envelope)))
     rc = mod.main()
-    return rc, capsys.readouterr().err
+    return rc, _context(capsys)
+
+
+def _context(capsys) -> str:
+    """The hook speaks on stdout as Stop additionalContext JSON."""
+    out = capsys.readouterr().out
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
 
 
 # ---------------------------------------------------------------- positives
@@ -137,14 +146,14 @@ def test_silent_when_no_background_jobs(monkeypatch, capsys, tmp_path):
     }
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(envelope)))
     assert mod.main() == 0
-    assert capsys.readouterr().err == ""
+    assert _context(capsys) == ""
 
 
 def test_respects_stop_hook_active(monkeypatch, capsys, tmp_path):
     envelope = {"session_id": "s", "transcript_path": "", "stop_hook_active": True}
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(envelope)))
     assert mod.main() == 0
-    assert capsys.readouterr().err == ""
+    assert _context(capsys) == ""
 
 
 def test_lsof_unavailable_stays_silent(monkeypatch, capsys, tmp_path):
@@ -209,7 +218,7 @@ def test_named_dead_job_fires_despite_unrelated_live_job(monkeypatch, capsys, tm
     }
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(envelope)))
     assert mod.main() == 0
-    err = capsys.readouterr().err
+    err = _context(capsys)
     assert "bdeadjob1" in err and "NOT RUNNING" in err
     assert "blivejob9" not in err  # must not speak about a job it isn't awaiting
 
@@ -229,4 +238,51 @@ def test_unnamed_await_defers_to_any_live_job(monkeypatch, capsys, tmp_path):
     }
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(envelope)))
     assert mod.main() == 0
-    assert capsys.readouterr().err == ""
+    assert _context(capsys) == ""
+
+
+# ------------------------------------------- regression: agent symlinks (2026-12-09)
+# Unmocked. A running subagent's task artifact is a symlink to its transcript, which
+# Claude Code appends to without holding open, so lsof shows 0 holders while it runs:
+# the gate called live subagents NOT RUNNING. Only Bash artifacts may be judged.
+
+def test_real_task_outputs_skip_agent_symlinks(monkeypatch, tmp_path):
+    sess = "sess-symlink-1"
+    tasks = tmp_path / "claude-501" / "-slug" / sess / "tasks"
+    tasks.mkdir(parents=True)
+    transcript = tmp_path / "agent-a0123456789abcdef.jsonl"
+    transcript.write_text("{}\n")
+    (tasks / "a0123456789abcdef.output").symlink_to(transcript)
+    bash_out = tasks / "bk9tp1zxr.output"
+    with open(bash_out, "w") as fh:
+        proc = subprocess.Popen(["sleep", "30"], stdout=fh)
+    try:
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        outs = mod._task_outputs(sess)
+        assert outs == [os.path.realpath(bash_out)]
+        assert mod._holders(outs[0])
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_dedupe_marker_is_stable_across_processes(tmp_path):
+    """hash() is salted per process; the marker must match on the next Stop."""
+    code = (
+        "import importlib.util,sys;"
+        f"s=importlib.util.spec_from_file_location('m', {str(HOOK)!r});"
+        "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+        "print(m._deduped('sess-dedupe-xproc', ['bjob1','bjob2']))"
+    )
+    marker_glob = list(Path("/tmp").glob("claude-bgliveness-sess-dedupe-*"))
+    for p in marker_glob:
+        p.unlink()
+    try:
+        first = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                               env={**os.environ, "PYTHONHASHSEED": "1"}).stdout.strip()
+        second = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                env={**os.environ, "PYTHONHASHSEED": "2"}).stdout.strip()
+        assert (first, second) == ("False", "True")
+    finally:
+        for p in Path("/tmp").glob("claude-bgliveness-sess-dedupe-*"):
+            p.unlink()

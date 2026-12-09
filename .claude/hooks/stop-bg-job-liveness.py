@@ -61,6 +61,7 @@ shared-tier action across 3+ projects and needs operator sign-off (hard limit #4
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -136,7 +137,11 @@ def _task_outputs(session_id: str) -> list[str]:
     for base in ("/private/tmp", "/tmp", os.environ.get("TMPDIR", "") or "/tmp"):
         pat = os.path.join(base, "claude-*", "*", session_id, "tasks", "*.output")
         hits.extend(glob.glob(pat))
-    uniq = {os.path.realpath(h) for h in hits}
+    # Agent-tool outputs are symlinks to the subagent transcript, which Claude Code
+    # appends to without holding open: lsof shows 0 holders while it runs (probed
+    # 2026-12-09), and its fresh mtime crowded Bash jobs out of MAX_JOBS. Agent tasks
+    # send their own completion notification; judge Bash artifacts only.
+    uniq = {os.path.realpath(h) for h in hits if not os.path.islink(h)}
     return sorted(uniq, key=lambda p: os.path.getmtime(p), reverse=True)[:MAX_JOBS]
 
 
@@ -177,7 +182,9 @@ def _tail(path: str, n: int = TAIL_CHARS) -> str:
 def _deduped(session_id: str, job_ids: list[str]) -> bool:
     """True if we already nudged about this exact job set recently."""
     key = "-".join(sorted(job_ids))[:80]
-    marker = f"/tmp/claude-bgliveness-{session_id[:12]}-{abs(hash(key)) % 10**8}"
+    # str hash() is salted per process, so the old name never matched a later run.
+    digest = hashlib.sha256(key.encode()).hexdigest()[:12]
+    marker = f"/tmp/claude-bgliveness-{session_id[:12]}-{digest}"
     now = time.time()
     try:
         if os.path.exists(marker) and now - os.path.getmtime(marker) < DEDUPE_SECONDS:
