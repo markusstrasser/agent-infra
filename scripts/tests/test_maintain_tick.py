@@ -629,3 +629,17 @@ def test_gather_infra_usage_registers_module_for_dataclass_exec():
     report = mt.gather_infra_usage()
     assert report["error"] is None, f"infra_usage_check failed: {report['error']}"
     assert isinstance(report["n_unadopted"], int)
+
+
+def test_ablation_grader_mirror_skips_non_graders(monkeypatch, tmp_path):
+    """A unit test named as a verifier is not a goal grader: the ablation mirror must
+    return None (inconclusive) without importing it, and still run a real grader."""
+    import gov
+    import maintain_tick
+
+    (tmp_path / "good_grader.py").write_text(
+        "def grade(repo):\n    return {'passed': True, 'margin': 1.0, 'evidence': 'ok'}\n")
+    (tmp_path / "test_scaffold.py").write_text("raise RuntimeError('imported a unit test')\n")
+    monkeypatch.setattr(gov, "GRADERS_ROOT", tmp_path)
+    assert maintain_tick._run_grader_against("good_grader.py", tmp_path)["passed"] is True
+    assert maintain_tick._run_grader_against("test_scaffold.py", tmp_path) is None

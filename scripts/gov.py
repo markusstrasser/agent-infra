@@ -284,6 +284,22 @@ def _summarize_reasoning(name: str, kind: str, stdout: str) -> dict:
 
 
 # ── gov-shrink dry-run ────────────────────────────────────────────────────────
+def resolve_grader(verifier: str) -> Path | None:
+    """Path of the goal grader a declared verifier names, or None when it names none:
+    the projects-root path is absent, or the file defines no top-level grade(). The one
+    definition of "is this a goal grader"; maintain_tick's ablation uses it too. The file
+    is read for the definition and not imported, so a unit test named as a verifier never
+    executes here."""
+    if not verifier:
+        return None
+    grader_file = (GRADERS_ROOT / verifier).resolve()
+    if not grader_file.is_file():
+        return None
+    if not re.search(r"^def grade\(", grader_file.read_text(errors="replace"), re.M):
+        return None
+    return grader_file
+
+
 def run_grader(verifier: str) -> dict | None:
     """Resolve + EXECUTE a governance grader, returning its ground-truth verdict
     {passed, margin, evidence}, or None when the declared verifier is not a goal grader:
@@ -295,12 +311,8 @@ def run_grader(verifier: str) -> dict | None:
     side-effect-free (module-level defs + grade()). A scaffold's own unit test is not a
     goal grader (it fails by construction once the scaffold is gone), so such a file is
     read for a grade() definition and never imported."""
-    if not verifier:
-        return None
-    grader_file = (GRADERS_ROOT / verifier).resolve()
-    if not grader_file.is_file():
-        return None
-    if not re.search(r"^def grade\(", grader_file.read_text(errors="replace"), re.M):
+    grader_file = resolve_grader(verifier)
+    if grader_file is None:
         return None
     try:
         spec = importlib.util.spec_from_file_location(grader_file.stem, grader_file)

@@ -759,10 +759,10 @@ def _run_grader_against(verifier: str, repo_path: Path) -> dict | None:
     evidence} or None if the grader file is absent. passed=None on grader error."""
     try:
         import gov
-        grader_file = (gov.GRADERS_ROOT / verifier).resolve()
+        grader_file = gov.resolve_grader(verifier)
     except Exception as e:  # noqa: BLE001
         return {"passed": None, "margin": None, "evidence": f"(gov/grader-path error: {str(e)[:100]})"}
-    if not grader_file.is_file():
+    if grader_file is None:
         return None
     try:
         spec = importlib.util.spec_from_file_location(grader_file.stem, grader_file)
