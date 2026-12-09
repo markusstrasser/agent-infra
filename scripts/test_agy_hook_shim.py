@@ -148,7 +148,6 @@ def test_pretool_secret_read_guard() -> None:
 
 def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
     reflex = SCRIPTS / "hooks" / "operator-catch-reflex.py"
-    cont = SCRIPTS / "hooks" / "continuation-directive-guard.py"
     with tempfile.TemporaryDirectory() as tmp:
         env = {"AGY_HOOK_STATE_DIR": tmp, "HOME": tmp}
         payload = {
@@ -160,8 +159,6 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
         cmd_args = [
             "--event",
             "PreInvocation",
-            "--run",
-            f"python3 {cont}",
             "--run",
             f"python3 {reflex}",
         ]
@@ -175,40 +172,40 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
         second = _invoke(cmd_args, payload, env_extra=env)
         assert second == {}, f"expected dedupe skip, got {second}"
 
-        # New user message in same conversation MUST run again (continuation prompt).
+        # New user message in same conversation MUST run again (new #f prompt).
         third = _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off"},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too"},
             env_extra=env,
         )
         msg3 = third["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "CONTINUATION DIRECTIVE" in msg3, msg3
+        assert "OPERATOR-CATCH REFLEX" in msg3, msg3
 
-        # Repeating the EXACT same user prompt ("Continue from where you left off") on a NEW
+        # Repeating the EXACT same user prompt ("#f you missed the second horizon bug too") on a NEW
         # USER_INPUT turn in the transcript MUST NOT be deduped!
         tr = Path(tmp) / "transcript.jsonl"
         tr.write_text(
-            json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n",
+            json.dumps({"type": "USER_INPUT", "content": "#f you missed the second horizon bug too"}) + "\n",
             encoding="utf-8",
         )
         turn_a = _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=env,
         )
         assert turn_a.get("injectSteps"), turn_a
         # Same turn (no new USER_INPUT line) still dedupes
         assert _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=env,
         ) == {}
         # Appending a second identical USER_INPUT turn fires hooks again
         with tr.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n")
+            fh.write(json.dumps({"type": "USER_INPUT", "content": "#f you missed the second horizon bug too"}) + "\n")
         turn_b = _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=env,
         )
         assert turn_b.get("injectSteps"), turn_b
@@ -219,7 +216,7 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
                 fh.write(json.dumps({"type": "GENERIC", "content": f"chunk-{i}-" + ("x" * 45_000)}) + "\n")
         assert _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=env,
         ) == {}
 
@@ -227,22 +224,22 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
         cold_env = {"AGY_HOOK_STATE_DIR": str(Path(tmp) / "cold"), "HOME": tmp}
         cold_1 = _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=cold_env,
         )
         assert cold_1.get("injectSteps"), cold_1
         assert _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=cold_env,
         ) == {}
 
         # A third identical USER_INPUT appended right after >300 KB of output MUST fire again!
         with tr.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"type": "USER_INPUT", "content": "Continue from where you left off"}) + "\n")
+            fh.write(json.dumps({"type": "USER_INPUT", "content": "#f you missed the second horizon bug too"}) + "\n")
         turn_c = _invoke(
             cmd_args,
-            {**payload, "lastUserInput": "Continue from where you left off", "transcriptPath": str(tr)},
+            {**payload, "lastUserInput": "#f you missed the second horizon bug too", "transcriptPath": str(tr)},
             env_extra=env,
         )
         assert turn_c.get("injectSteps"), turn_c
