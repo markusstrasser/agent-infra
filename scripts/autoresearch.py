@@ -651,6 +651,8 @@ def build_prompt(
     - If recent experiments show a pattern of failures, try something radically different
     - Simpler is better: removing code for equal results is a win
     - Do NOT modify any read-only files
+    - You have at most {config.get('max_turns', 10)} turns and {config.get('mutator_timeout', 300)} seconds for this change
+    - If the task or environment looks broken (missing file, failing command, bad credential), write one line naming what is broken to .autoresearch-problem.txt in the worktree, with no secret values or file contents, then stop
 
     {edit_instruction}
     """))
@@ -658,8 +660,37 @@ def build_prompt(
     return "\n".join(parts)
 
 
+def _report_mutator_problem(worktree: Path) -> None:
+    """Post a mutator-written .autoresearch-problem.txt to the peer inbox, then delete it (fail-open)."""
+    problem = worktree / ".autoresearch-problem.txt"
+    if not problem.exists():
+        return
+    try:
+        text = problem.read_text(encoding="utf-8", errors="replace").strip()
+        subprocess.run(
+            ["python3", str(Path(__file__).resolve().parent / "hooks" / "session-state-refresh.py"),
+             "--post", f"autoresearch problem ({worktree.name}): {text[:300]}",
+             "--from", "autoresearch",
+             "--cwd", str(Path(__file__).resolve().parents[1])],
+            timeout=10, check=False, capture_output=True,
+        )
+    except Exception:
+        pass
+    try:
+        problem.unlink()
+    except OSError:
+        pass
+
+
 def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str, float]:
     """Run claude to edit files. Returns (description, cost_usd)."""
+    try:
+        return _run_mutator_claude_once(config, worktree, prompt)
+    finally:
+        _report_mutator_problem(worktree)
+
+
+def _run_mutator_claude_once(config: dict, worktree: Path, prompt: str) -> tuple[str, float]:
     cmd = [
         "claude", "-p", prompt,
         "--dangerously-skip-permissions",

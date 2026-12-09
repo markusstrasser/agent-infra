@@ -281,3 +281,36 @@ def test_mutator_other_errors_stay_errors(monkeypatch, tmp_path):
 def test_mutator_timeout_names_the_configured_limit(monkeypatch, tmp_path):
     _fake_claude(monkeypatch, timeout=True)
     assert autoresearch._run_mutator_claude({"mutator_timeout": 42}, tmp_path, "p")[0] == "TIMEOUT: mutator took >42s"
+
+
+def _fake_claude_writing_problem(monkeypatch, tmp_path, problem_text):
+    import subprocess
+    posts = []
+    result = [{"type": "result", "total_cost_usd": 0.0, "result": "done"}]
+
+    def run(cmd, *args, **kwargs):
+        if "--post" in cmd:
+            posts.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if problem_text is not None:
+            (tmp_path / ".autoresearch-problem.txt").write_text(problem_text)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(result), stderr="")
+
+    monkeypatch.setattr(autoresearch.subprocess, "run", run)
+    return posts
+
+
+def test_mutator_problem_file_posted_once_and_removed(monkeypatch, tmp_path):
+    posts = _fake_claude_writing_problem(monkeypatch, tmp_path, "eval script missing")
+    autoresearch._run_mutator_claude({}, tmp_path, "p")
+    assert len(posts) == 1
+    cmd = posts[0]
+    assert "eval script missing" in cmd[cmd.index("--post") + 1]
+    assert cmd[cmd.index("--from") + 1] == "autoresearch"
+    assert not (tmp_path / ".autoresearch-problem.txt").exists()
+
+
+def test_mutator_no_problem_file_no_post(monkeypatch, tmp_path):
+    posts = _fake_claude_writing_problem(monkeypatch, tmp_path, None)
+    autoresearch._run_mutator_claude({}, tmp_path, "p")
+    assert posts == []
