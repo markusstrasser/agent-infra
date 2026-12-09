@@ -20,6 +20,8 @@ still passes, the scaffold was training wheels and is proposed for retirement. T
 static ablation (`maintain-tick --subtract --ablate`) only decides scaffolds the grader
 reads, such as rule text; a hook that changes behavior needs its goal grader run over
 a period with the hook off or log-only, which for a shared hook is the operator's call.
+Operator ruling 2026-12-09: when that measurement would be noisy or inconclusive, retire
+the scaffold rather than design an experiment; a live caller still blocks deleting a tool.
 Goals + verifiers are durable; rules are not. Telos: the governance corpus
 **shrinks** as IQ rises. Report: `just gov-report` (read-only; markdown/git is
 authoritative — there is no governance DB).
