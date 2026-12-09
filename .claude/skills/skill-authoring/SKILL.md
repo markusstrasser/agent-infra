@@ -11,12 +11,12 @@ description: Create, design, and validate Agent Skills for Claude Code. Use when
 
 ## Before Writing: Scope Check
 
-Before writing a skill >50 lines, confirm scope with the user. One question saves a full rewrite:
-- **Tools vs domain?** "Should this cover the APIs/tools, or the domain-specific workflows?"
-- **Who's the audience?** All projects (global skill) or one project (local skill)?
-- **What's excluded?** Knowing what NOT to cover prevents bloat.
+Before writing a skill >50 lines, settle its scope, and state what you assumed at the top of your reply so a wrong guess costs one correction:
+- **Tools vs domain?** The APIs/tools, or the domain-specific workflows.
+- **Audience?** All projects (global skill) or one project (local skill).
+- **Excluded?** What the skill does not cover; naming it prevents bloat.
 
-Don't write 280 lines then discover the user wanted a different angle.
+Ask first only when the request fits two materially different skills and nothing in the repo or the conversation picks one.
 
 ## File Structure
 
@@ -41,6 +41,7 @@ user-invocable: true                  # false = hide from /menu (background know
 disable-model-invocation: true        # true = manual /name only (for side-effect workflows)
 allowed-tools: Read, Grep, Glob       # tool whitelist (convenience, not security boundary)
 model: opus                           # per-skill model override
+effort: medium                        # reasoning depth for this skill (low … max)
 context: fork                         # run in isolated subagent
 agent: Explore                        # subagent type (Explore, Plan, general-purpose, or custom)
 hooks:                                # skill-scoped hooks
@@ -80,9 +81,9 @@ All fields optional. Only `description` is strongly recommended.
 - Files: !`gh pr diff --name-only`
 ```
 
-### Extended Thinking
+### Effort
 
-Include "ultrathink" anywhere in skill content to enable extended thinking.
+Set `effort:` in frontmatter to control how deeply the skill reasons; thinking is always on for current models, so there is no keyword to enable it.
 
 ## Writing Descriptions
 
@@ -155,7 +156,6 @@ When a SKILL.md exceeds ~400 lines, extract low-frequency content to `references
 **The chicken-and-egg problem:** Some content (tool routing, API selection) is needed BEFORE the first tool call. If you extract it entirely to L3, the agent must read the reference file before doing anything -- adding a tool call and context load to every invocation. Keep a compact routing summary (5-15 lines) in L2 with a pointer to the full reference.
 
 **Production examples:**
-- `researcher/` -- 44-row tool table + Exa search philosophy extracted to `references/tool-routing.md` and `references/search-philosophy.md`. 15-line routing summary stays in L2. Result: 37K -> 19K (49% reduction).
 - `model-guide/` -- `PROMPTING_*.md`, `BENCHMARKS.md`, `CHANGELOG.md` moved to `references/`. Quick selection matrix stays in L2.
 
 ### Reference File Pointers
