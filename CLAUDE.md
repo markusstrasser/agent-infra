@@ -22,6 +22,7 @@ This codebase is yours: how it's built is your call, and you'll keep building on
 | Health/activity or cross-project wiring | `scripts/doctor.py`, `scripts/dashboard.py`; [runtime operations](docs/runtime-operations.md) |
 | Hook implementation or evaluation | [hook design](docs/hook-design.md), `just hooks-smoke`, `just hook-roi`, `just hook-decay` |
 | Model/transport choice | `llmx info` (mirror: `~/.claude/cache/llmx-routing.json`); `model-guide` and `llmx-guide` skills |
+| Single-VM compute on public data without Modal spend | [Colab compute](docs/colab-compute.md): `colab` CLI, measured shapes, what fits |
 | Path-dependent architecture decision | `.claude/rules/decision-journal.md`; record alternatives and why the choice matters |
 | Constitution evaluation or historical rationale | [constitution history](docs/constitution-history.md) |
 | Session forensics/cockpit | `docs/session-forensics.md`; `cockpit.md` and `.claude/rules/cockpit.md` |
