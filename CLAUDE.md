@@ -70,9 +70,9 @@ A model judge does not turn taste into verifiable work. Decompose mixed tasks; d
 
 **9. Skills governance.** Agent-infra owns skill authoring quality, testing and propagation policy. Canonical shared skills live in `~/Projects/skills/`; `/observe` and improvement-log track their outcomes.
 
-**10. Fail open, carve out exceptions.** Hooks fail open by default. Fail closed for protected-data writes, parser-confirmed shell syntax errors and repeated failure loops (>5). Valid multiline shell syntax is never itself a block condition. Extend exceptions only with measured value.
+**10. Fail open, carve out exceptions.** Hooks fail open by default. Fail closed for protected-data writes and repeated failure loops (>5). Valid multiline shell syntax is never itself a block condition. Extend exceptions only with measured value.
 
-**11. Recurring patterns become architecture.** A workflow that keeps recurring warrants a hook, skill or scaffold when the measured problem and verifier justify it.
+**11. Recurring patterns become architecture.** A workflow that keeps recurring warrants a hook, skill or scaffold when the measured problem and verifier justify it and the model cannot already handle it unaided.
 
 **12. Cross-model review by context.** Whether a decision gets one depends on what a wrong call would cost and what a probe or test can settle first; the global review triggers decide. When one runs, review concrete proposals, verify claims independently, and surface disagreement with the user's expressed preference to the user.
 

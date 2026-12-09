@@ -37,12 +37,12 @@ Git is the safety net — can always revert. Compute cost risk handled via vendo
 
 ## Strategy
 
-1. **Session forensics** — session-analyst finds behavioral anti-patterns, improvement-log tracks them to architectural fixes.
-2. **Hook engineering** — deterministic guards that prevent known failure modes (instructions alone = 0% reliable).
+1. **Session forensics** — `/observe` finds behavioral anti-patterns, improvement-log tracks them to architectural fixes.
+2. **Hook engineering** — deterministic guards for what a frontier model cannot do unaided: facts outside its context, safety boundaries and mechanical fixes. Behavior it already has gets no hook.
 3. **Observability** — cockpit components keep the human informed without requiring them to ask.
 4. **Research** — stay current on agent behavior research, absorb what's applicable. Research has intrinsic value — it changes how agents think and prompt, even when it doesn't produce a hook or script. No enforcement quota on research-to-implementation conversion.
 5. **Cross-project propagation** — organic, pull-based. The human runs sessions from agent-infra that touch other repos; sub-projects query agent-infra via MCP when relevant.
-6. **Multi-vendor agent ops** — Claude Code is primary, but Codex/Gemini/Kimi CLIs serve as sub-agents and alternative interfaces. Subscriptions are often cheaper than API. CLAUDE.md symlinks (AGENTS.md) ensure instruction parity where possible.
+6. **Multi-vendor agent ops** — Claude Code is primary, but Codex and Gemini CLIs serve as sub-agents and alternative interfaces. Subscriptions are often cheaper than API. CLAUDE.md symlinks (AGENTS.md) ensure instruction parity where possible.
 7. **Self-improvement** — agent-infra improves its own tooling using the same methods it applies to sub-projects.
 
 ## Execution Model
@@ -67,11 +67,11 @@ The system must actively detect when goals shift, not wait for the human to arti
 
 ## Quality Standard
 
-Recurring patterns must become architecture — not instructions, not snippets, not manual habits (the Raycast-snippet heuristic). Qualitative reports from session-analyst are the primary feedback mechanism. No arbitrary numeric targets — the goal is "no stupid shit in the logs," judged by comparing actual runs against what an optimal run would look like.
+Recurring failures the model cannot fix unaided must become architecture — a tool, test or hook — not instructions, snippets or manual habits (the Raycast-snippet heuristic). Qualitative `/observe` reports are the primary feedback mechanism. No arbitrary numeric targets — the goal is "no stupid shit in the logs," judged by comparing actual runs against what an optimal run would look like.
 
 ## Projects Served
 
-All projects: genomics, phenome, intel, hutter, emb, skills, research-mcp, and any future repos. Cross-project work happens organically — the human runs Claude Code from agent-infra and touches other repos as needed. The agent-infra MCP provides a query interface so sub-projects can access agent-infra's knowledge without carrying it. Agent-Infra provides: shared skills, hooks, MCP servers, maintenance checklists, session analysis, observability, and the research pipeline.
+All projects: genome-engine, arena, intel, hutter, emb, skills, llmx, evals, frontier, research-mcp, and any future repos. Cross-project work happens organically — the human runs Claude Code from agent-infra and touches other repos as needed. The agent-infra MCP provides a query interface so sub-projects can access agent-infra's knowledge without carrying it. Agent-Infra provides: shared skills, hooks, MCP servers, maintenance checklists, session analysis, observability, and the research pipeline.
 
 ## Skills Ownership
 
