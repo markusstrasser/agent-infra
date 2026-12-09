@@ -88,16 +88,12 @@ def parse_frontmatter(text: str) -> dict:
 def has_verify_block(text: str) -> bool:
     """True if the plan body has a ```verify block with >=1 runnable command.
 
-    The plan-closure mechanism is the ` ```verify ` block, RUN and BLOCKED-ON by
-    skills/hooks/stop-plan-gate.sh (globally wired). This is the agent-infra-side
-    ADOPTION metric for that mechanism — NOT a parallel frontmatter contract. A
-    2026-06-19 history check found the gate fires in every repo but 0/334 plans
-    supplied a block; the binding constraint was adoption, so /decide now emits one
-    and this reports coverage.
+    The plan's acceptance check is its ` ```verify ` block, which /decide emits.
+    This reports adoption. (stop-plan-gate.sh, which ran the block at stop time,
+    was deleted 2026-12-09 after it had been unwired.)
 
-    Parse mirrors stop-plan-gate.sh EXACTLY (lines between a ```verify fence and the
-    next ``` fence, excluding blanks and # comments) so coverage == what the gate
-    would actually run. The hook stays authoritative for enforcement; this is a
+    Counts lines between a ```verify fence and the next ``` fence, excluding blanks
+    and # comments. The hook stays authoritative for enforcement; this is a
     read-only dashboard, so a slight parse drift only mis-counts, never mis-gates.
     """
     in_verify = False
@@ -198,7 +194,7 @@ def main():
     parser.add_argument("--completed", help="Comma-separated completed phase numbers")
     parser.add_argument("--verify-coverage", action="store_true",
                         help="Report which plans carry a runnable ```verify block "
-                             "(the enforced stop-plan-gate mechanism; advisory, never blocks)")
+                             "(advisory, never blocks)")
     parser.add_argument("--stale", nargs="?", const=14, type=int, metavar="DAYS",
                         help="List OPEN plans (not done/failed) untouched >DAYS (default 14) — "
                              "abandoned-plan triage for the human; never deletes anything")
@@ -232,7 +228,7 @@ def main():
             print(json.dumps(rows, indent=2))
             return
         covered = [r for r in rows if r["has_verify"]]
-        print(f"Verify-block coverage (skills/hooks/stop-plan-gate.sh runs + blocks on it) — "
+        print(f"Verify-block coverage — "
               f"{len(covered)}/{len(rows)} plans carry a runnable ```verify block")
         print("  a plan with no block gets NO stop-time enforcement; /decide now emits one")
         print("-" * 78)

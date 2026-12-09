@@ -40,8 +40,6 @@
 2. **Add meta-rule** — In global CLAUDE.md or rules file: "When a stop hook provides additionalContext, read and address it before confirming stop."
 
 **Files to change:**
-- `~/Projects/skills/hooks/stop-plan-gate.sh` — if plan has uncompleted items, this should "block" not "allow"
-- `~/.claude/hooks/stop-verify-claims.sh` — already blocks on unverified claims (correct)
 - `~/Projects/skills/hooks/stop-uncommitted-warn.sh` — already attempts auto-commit (correct)
 - `~/.claude/hooks/stop-debrief.sh` — disabled and unregistered. A real debrief gate should block once and name the exact daily log path.
 

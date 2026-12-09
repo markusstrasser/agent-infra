@@ -147,15 +147,11 @@ Reusable hook scripts symlinked into projects. All fail open (broken hook ≠ bl
 
 | Hook | Type | What it does |
 |------|------|-------------|
-| `postwrite-source-check.sh` | PostToolUse | Blocks writes to research paths without source tags (exit 2) |
-| `stop-research-gate.sh` | Stop | Reminds about primary sources + disconfirmation before stopping |
 | `pretool-data-guard.sh` | PreToolUse | Generalized data file protection (configurable paths) |
 | `pretool-bash-loop-guard.sh` | PreToolUse | Uses non-executing `zsh -n` to block parser-confirmed multiline control-structure errors |
 | `posttool-bash-failure-loop.sh` | PostToolUse | Detects 5+ consecutive Bash failures, warns agent to stop retrying |
-| `pretool-commit-check.sh` | PreToolUse:Bash | Checks git commit messages: [prefix], no Co-Authored-By, governance trailers |
-| `pretool-search-burst.sh` | PreToolUse | Warns at 4, blocks at 8 consecutive searches |
 
-**Deployed to:** intel (postwrite-source-check.sh, posttool-bash-failure-loop.sh), global (commit-check, search-burst, bash-loop-guard)
+Live wiring: `~/.claude/settings.json` and each project's `.claude/settings.json`; commit-message checks run inside `pretool-bash-dispatch.py`.
 **Selve:** has its own prompt-type Stop hook for research quality (more sophisticated than shell version)
 
 ## Shared Agents (`~/.claude/agents/`)

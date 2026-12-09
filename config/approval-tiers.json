@@ -17,8 +17,7 @@
       "hooks": [
         "pretool-data-guard.sh",
         "pretool-append-only-guard.sh",
-        "pretool-archive-guard.sh",
-        "pretool-plan-protect.sh"
+        "pretool-archive-guard.sh"
       ]
     },
     {
@@ -26,10 +25,8 @@
       "action": "block",
       "description": "Destructive or scope-violating git operations",
       "hooks": [
-        "pretool-git-add-all-guard.sh",
         "pretool-destructive-git-ref.sh",
-        "pretool-multiagent-commit-guard.sh",
-        "pretool-no-background-commit.sh"
+        "pretool-multiagent-commit-guard.sh"
       ]
     },
     {
@@ -48,7 +45,6 @@
       "description": "Modal spend \u2014 per-request cost and run guards; metered llmx spend is capped in llmx spend_guard",
       "hooks": [
         "pretool-modal-cost-guard.sh",
-        "pretool-modal-run-guard.sh",
         "pretool-modal-script-audit.sh"
       ]
     },
@@ -59,8 +55,6 @@
       "hooks": [
         "pretool-uv-python-guard.py",
         "pretool-genomics-pythonpath-guard.py",
-        "pretool-duckdb-quote-guard.sh",
-        "pretool-timeout-modal-guard.sh",
         "pretool-monitor-pattern-guard.py"
       ]
     },
@@ -71,8 +65,6 @@
       "hooks": [
         "pretool-subagent-gate.sh",
         "pretool-worktree-staleness-guard.py",
-        "pretool-regression-dag-gate.sh",
-        "pretool-research-skill-gate.py",
         "pretool-subagent-settings-guard.py",
         "pretool-live-batch-edit-guard.py"
       ]
@@ -82,29 +74,10 @@
       "action": "warn",
       "description": "Front-load context; does not block",
       "hooks": [
-        "pretool-inventory-dispatch.py",
-        "pretool-bg-dispatch-footgun.py",
-        "pretool-heavy-load-guard.sh",
-        "pretool-cost-awareness.sh",
         "pretool-companion-remind.sh",
-        "pretool-governance-edit-notice.sh",
-        "pretool-research-provenance-warn.sh",
-        "pretool-search-burst.sh",
-        "pretool-consensus-search.sh",
         "pretool-skill-log.sh",
-        "pretool-source-remind.sh",
         "pretool-dataset-probe-first.sh",
-        "pretool-eval-preflight.sh",
-        "pretool-modal-run-detach-nudge.sh"
-      ]
-    },
-    {
-      "id": "lint_advisory",
-      "action": "warn",
-      "description": "Pre-commit / AST / commit-message nudges",
-      "hooks": [
-        "pretool-ast-precommit.sh",
-        "pretool-commit-check.sh"
+        "pretool-eval-preflight.sh"
       ]
     },
     {
