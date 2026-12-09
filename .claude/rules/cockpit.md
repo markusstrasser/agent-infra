@@ -16,7 +16,6 @@ Full reference: `cockpit.md`. This rule is the edit-time cheat sheet.
 ## What each vendor gets
 
 - **Claude:** `scripts/claude-statusline.sh` → 2-line TUI HUD + Ghostty tab. Installed: `~/.claude/statusline.sh` symlink.
-- **Cursor:** `scripts/cursor-statusline.sh` → same grammar, `◇` vendor marker. Config: `~/.cursor/cli-config.json` `statusLine.command` (absolute path).
 - **Codex:** **no statusline API** — only `codex-tab-title.sh` + `codex_hook_shim.py` TTY flush. Never read `/tmp/claude-cockpit-*` in Codex hooks; use rollout JSONL.
 
 ## Shared module

@@ -34,8 +34,7 @@ This table is the default — deviate with a `Native-First:` commit trailer expl
 - "I need to see what ran last night" → `uv run agentlogs recent`, not a new status script
 - "I need to run something daily" → launchd plist, not a Python scheduler
 - "A watcher should guard every mutating run" → make it a `just` recipe-**dependency**, not a
-  daemon. Genomics: `pipeline-run *ARGS: _ensure-control-plane ensure-crash-loop-watch`
-  (`justfile:1848`) — the watcher fires when you invoke work, then ends with it. Genomics
-  retired its cron-daemons this way (`justfile:224` "Replaces the cron-daemon pattern;
-  user-invoked"). Keep a daemon only where progress must happen unattended (hutter's overnight
+  daemon. Genomics (since archived) did this with `pipeline-run *ARGS: _ensure-control-plane
+  ensure-crash-loop-watch`: the watcher fires when you invoke work, then ends with it, and it
+  replaced that repo's cron-daemons. Keep a daemon only where progress must happen unattended (hutter's overnight
   search; anim's `$0`-idle hourly outer-loop). Anchor: `decisions/2026-06-30-cross-repo-loop-transfers.md` (T3).

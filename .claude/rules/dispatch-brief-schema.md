@@ -40,15 +40,9 @@ that never reports `missing` is lying about coverage, not achieving it.
 ```
 gather  → .model-review/<slug>-context.md   + <slug>-coverage.json   (read-only assembly)
 critique→ .model-review/findings.json       + per-axis files          (engine dispatch)
-write   → worktree → diff → `just code-review` on the diff → merge     (mutation path)
+write   → worktree → diff → review of the diff → merge                 (mutation path)
 ```
 
 `--json` is the machine lane on every verb; bare invocation prints the
 human/agent-readable brief. Flags after the path are `*args`-forwarded to the
 engine's argparse — `just` itself does not parse them.
-
-## Status
-
-Phase 1 of the 2026-06-16 just-cli dispatch unification plan (plan file expired; the recipes are the record).
-`gather`/`critique` implement this; `code-review`/`rsi` adopt it when they
-graduate from skill to recipe (Phase 3, gated on Phase-2 measurement).

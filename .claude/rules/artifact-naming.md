@@ -30,7 +30,7 @@ a session discriminator to prevent overwrites.
 ### Shell snippet for skills
 
 ```bash
-SID=$(cat ~/.claude/current-session-id 2>/dev/null | head -c8 || date +%s | tail -c 8)
+SID=$(cat .claude/current-session-id 2>/dev/null | head -c8 || date +%s | tail -c 8)
 OUTFILE="${ARTIFACT_DIR}/$(date +%Y-%m-%d)-${SID}-${QUALIFIER}.json"
 ```
 
