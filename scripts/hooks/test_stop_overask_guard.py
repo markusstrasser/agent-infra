@@ -158,3 +158,18 @@ def test_agy_hook_shim_translates_stop_to_continue(tmp_path: Path):
         check=True,
     )
     assert json.loads(proc2.stdout) == {}
+
+
+def test_log_only_switch_suppresses_block(tmp_path: Path, monkeypatch):
+    mod = _load_mod()
+    monkeypatch.setenv("HOOK_TRIGGER_LOG", str(tmp_path / "triggers.jsonl"))
+    env = {"last_assistant_text": "Want me to fix these 5 visual/UI defects now?", "cwd": str(tmp_path)}
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(tmp_path / "none.json"))
+    assert mod.handle_payload(env).get("decision") == "block"
+    state = tmp_path / "log-only.json"
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(state))
+    from datetime import datetime, timedelta, timezone
+    exp = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0).isoformat()
+    state.write_text(json.dumps({"stop-overask-guard": exp}))
+    assert mod.handle_payload(env) == {}
+    assert '"log-only"' in (tmp_path / "triggers.jsonl").read_text()

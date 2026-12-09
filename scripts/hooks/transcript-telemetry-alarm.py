@@ -563,6 +563,25 @@ def _pop_pending_advisory(sid8: str, now_ts: float) -> str | None:
     return "\n".join(messages) if messages else None
 
 
+LOG_ONLY_NAME = "transcript-telemetry-alarm"
+
+
+def _suppressed(detail: str) -> bool:
+    """Operator log-only switch (skills hooks/hook_log_only.py). Any failure -> False."""
+    try:
+        import importlib.util as _ilu
+
+        path = Path.home() / "Projects" / "skills" / "hooks" / "hook_log_only.py"
+        spec = _ilu.spec_from_file_location("hook_log_only", path)
+        if not spec or not spec.loader:
+            return False
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.suppress(LOG_ONLY_NAME, detail))
+    except Exception:  # noqa: BLE001 — fail open: the hook acts normally
+        return False
+
+
 def handle_payload(
     payload: dict[str, Any], *, dialect: str = "agy", now: float | None = None
 ) -> dict[str, Any]:
@@ -620,6 +639,9 @@ def handle_payload(
 
     all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms
     if not all_alarms:
+        return {}
+    # Log-only window: drop the injection and the agy side-watch spawn (both are effects).
+    if _suppressed(all_alarms[0].splitlines()[0] if all_alarms[0] else ""):
         return {}
 
     # When a real friction alarm fires in agy, also trigger the detached cross-lab

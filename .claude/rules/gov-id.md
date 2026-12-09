@@ -26,8 +26,11 @@ authoritative — there is no governance DB).
 
 To run an off-window, the operator sets `just hook-log-only set <name> --days 7`
 (max 14), then measures the hook's goal grader over that period. The switch
-expires on its own and `just gov-report` lists it while active. It only silences
-rewrites and advisories (logged as `log-only`); a gate result that blocks ignores it.
+expires on its own and `just gov-report` lists it while active. Only two kinds of
+hook honor it (logged as `log-only`): the Bash dispatcher's rewrite/advise gates (a
+blocking result ignores it), and standalone hooks that declare `LOG_ONLY_NAME` and
+call `suppress()`. `set` refuses any other name. A hook whose effect is a safety
+boundary never opts in.
 
 ## The Gov-ID block
 

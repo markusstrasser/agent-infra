@@ -377,3 +377,36 @@ def test_sidechain_isolation_and_flock_contention(monkeypatch, tmp_path: Path):
         now=now,
     )
     assert "ZOOM-OUT ALARM" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_log_only_switch_silences_alarm(monkeypatch, tmp_path: Path):
+    import subprocess
+    import sys
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
+    monkeypatch.setenv("HOOK_TRIGGER_LOG", str(tmp_path / "triggers.jsonl"))
+
+    def fire(label: str) -> str:
+        # Fresh session state per call so the alarm cooldown cannot mask the switch.
+        monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / f"state-{label}"))
+        tr = tmp_path / f"transcript-{label}.jsonl"
+        payload = json.dumps({"conversationId": "s1", "transcriptPath": str(tr), "cwd": str(tmp_path)})
+        run = lambda: subprocess.run([sys.executable, str(HOOK), "--dialect", "agy"], input=payload,
+                                     capture_output=True, text=True, timeout=10).stdout.strip()
+        _append(tr, {"type": "GENERIC", "created_at": "2026-12-03T09:00:00Z", "content": "hello"})
+        run()  # first attach consumes history silently
+        _append(tr, {"type": "GENERIC", "created_at": "2026-12-03T10:10:00Z",
+                     "content": "Tool is running as a background task with task id: s1/task-1 Task Description: uv run pytest -q tools/"})
+        _append(tr, {"type": "SYSTEM_MESSAGE", "created_at": "2026-12-03T10:14:00Z",
+                     "content": '[Message] timestamp=2026-12-03T10:14:00Z sender=s1/task-1 content=Task id "s1/task-1" finished with result:\nCommand exited with code 0.'})
+        return run()
+
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(tmp_path / "none.json"))
+    assert "HARNESS SPEED ALARM" in fire("on")
+    exp = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0).isoformat()
+    state = tmp_path / "log-only.json"
+    state.write_text(json.dumps({"transcript-telemetry-alarm": exp}))
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(state))
+    assert fire("off") == "{}"
+    assert '"log-only"' in (tmp_path / "triggers.jsonl").read_text()

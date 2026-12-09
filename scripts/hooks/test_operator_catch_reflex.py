@@ -82,3 +82,17 @@ if __name__ == "__main__":
     test_silent_on_ordinary_prompts_and_false_positives()
     test_silent_on_harness_frames_and_malformed_input()
     print("operator-catch-reflex tests: PASS")
+
+
+def test_log_only_switch_silences_advisory(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("HOOK_TRIGGER_LOG", str(tmp_path / "triggers.jsonl"))
+    payload = {"prompt": "#f you forgot to check the physical horizon", "cwd": ".", "session_id": "s1"}
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(tmp_path / "none.json"))
+    assert "OPERATOR-CATCH REFLEX" in _ctx(_run(payload))
+    state = tmp_path / "log-only.json"
+    exp = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0).isoformat()
+    state.write_text(json.dumps({"operator-catch-reflex": exp}))
+    monkeypatch.setenv("HOOK_LOG_ONLY_FILE", str(state))
+    assert _run(payload) == ""

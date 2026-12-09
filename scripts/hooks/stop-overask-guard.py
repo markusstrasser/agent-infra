@@ -233,6 +233,25 @@ def _read_last_assistant_text(transcript_path: str) -> str:
     return ""
 
 
+LOG_ONLY_NAME = "stop-overask-guard"
+
+
+def _suppressed(detail: str) -> bool:
+    """Operator log-only switch (skills hooks/hook_log_only.py). Any failure -> False."""
+    try:
+        import importlib.util as _ilu
+
+        path = Path.home() / "Projects" / "skills" / "hooks" / "hook_log_only.py"
+        spec = _ilu.spec_from_file_location("hook_log_only", path)
+        if not spec or not spec.loader:
+            return False
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.suppress(LOG_ONLY_NAME, detail))
+    except Exception:  # noqa: BLE001 — fail open: the hook acts normally
+        return False
+
+
 def _log_trigger(matched_sentence: str) -> None:
     helper = Path.home() / "Projects" / "skills" / "hooks" / "hook-trigger-log.sh"
     if not helper.is_file():
@@ -278,6 +297,8 @@ def handle_payload(env: dict[str, Any]) -> dict[str, Any]:
     if not should_block:
         return {}
 
+    if _suppressed(sentence):
+        return {}
     _log_trigger(sentence)
     return {"decision": "block", "reason": build_reason(sentence)}
 

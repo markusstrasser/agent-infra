@@ -118,6 +118,25 @@ def build_advisory(triggers: list[str]) -> str:
     )
 
 
+LOG_ONLY_NAME = "operator-catch-reflex"
+
+
+def _suppressed(detail: str) -> bool:
+    """Operator log-only switch (skills hooks/hook_log_only.py). Any failure -> False."""
+    try:
+        import importlib.util as _ilu
+
+        path = Path.home() / "Projects" / "skills" / "hooks" / "hook_log_only.py"
+        spec = _ilu.spec_from_file_location("hook_log_only", path)
+        if not spec or not spec.loader:
+            return False
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.suppress(LOG_ONLY_NAME, detail))
+    except Exception:  # noqa: BLE001 — fail open: the hook acts normally
+        return False
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -131,6 +150,8 @@ def main() -> int:
             return 0
         triggers = match_triggers(prompt)
         if not triggers:
+            return 0
+        if _suppressed(",".join(triggers)):
             return 0
         print(
             json.dumps(
