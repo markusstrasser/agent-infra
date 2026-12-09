@@ -227,8 +227,10 @@ def llm_enrich(proposal: dict) -> dict:
         if r.returncode == 0 and out and "Credit balance is too low" not in out:
             proposal["verifier_sketch"] = out[:500]
             proposal["llm_enriched"] = True
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        pass  # fail-open: keep the deterministic sketch
+    except subprocess.TimeoutExpired:
+        proposal["llm_enrich_status"] = "timed_out"  # fail-open: keep the deterministic sketch
+    except (FileNotFoundError, OSError):
+        proposal["llm_enrich_status"] = "unavailable"
     return proposal
 
 

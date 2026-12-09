@@ -708,6 +708,8 @@ def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str,
                             cost = entry.get("total_cost_usd", 0.0)
                             text = entry.get("result", "")
                             is_error = entry.get("is_error", False)
+                            if entry.get("subtype") == "error_max_turns":
+                                return f"CAPPED: hit --max-turns {config.get('max_turns', 10)}", cost
                             if is_error:
                                 return f"ERROR: {text[:100]}", cost
                             if text:
@@ -739,7 +741,7 @@ def _run_mutator_claude(config: dict, worktree: Path, prompt: str) -> tuple[str,
         return description, cost
 
     except subprocess.TimeoutExpired:
-        return "TIMEOUT: mutator took >5min", 0.0
+        return f"TIMEOUT: mutator took >{config.get('mutator_timeout', 300)}s", 0.0
 
 
 # The Codex mutator's model when the experiment names none. Always sent, so ~/.codex/config.toml never picks it.
@@ -1137,12 +1139,12 @@ def run_experiment_loop(config: dict, config_path: Path, tag: str,
             print(f"[autoresearch] Mutator done: {description[:80]}")
 
             # 2b. Check for mutator errors (billing, model errors, etc.)
-            if description.startswith("ERROR:"):
+            if description.startswith(("ERROR:", "CAPPED:")):
                 print(f"[autoresearch] MUTATOR ERROR: {description}")
                 log.log_experiment({
                     "experiment_id": experiment_id,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "status": "error",
+                    "status": "capped" if description.startswith("CAPPED:") else "error",
                     "description": description,
                     "cost_usd": cost,
                     "node_type": node_type,

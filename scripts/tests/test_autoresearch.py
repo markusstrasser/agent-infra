@@ -250,3 +250,34 @@ def test_private_grader_filesystem_boundary(tmp_path):
                  grading=True)
     assert writer.returncode != 0
     assert not output.exists()
+
+
+def _fake_claude(monkeypatch, stdout=None, timeout=False):
+    import subprocess
+
+    def run(*args, **kwargs):
+        if timeout:
+            raise subprocess.TimeoutExpired(cmd="claude", timeout=kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(autoresearch.subprocess, "run", run)
+
+
+def test_mutator_turn_cap_is_recorded_as_capped(monkeypatch, tmp_path):
+    result = [{"type": "result", "subtype": "error_max_turns", "is_error": True,
+               "total_cost_usd": 0.4, "result": ""}]
+    _fake_claude(monkeypatch, stdout=json.dumps(result))
+    description, cost = autoresearch._run_mutator_claude({"max_turns": 7}, tmp_path, "p")
+    assert description == "CAPPED: hit --max-turns 7" and cost == 0.4
+
+
+def test_mutator_other_errors_stay_errors(monkeypatch, tmp_path):
+    result = [{"type": "result", "subtype": "error_during_execution", "is_error": True,
+               "total_cost_usd": 0.1, "result": "boom"}]
+    _fake_claude(monkeypatch, stdout=json.dumps(result))
+    assert autoresearch._run_mutator_claude({}, tmp_path, "p")[0] == "ERROR: boom"
+
+
+def test_mutator_timeout_names_the_configured_limit(monkeypatch, tmp_path):
+    _fake_claude(monkeypatch, timeout=True)
+    assert autoresearch._run_mutator_claude({"mutator_timeout": 42}, tmp_path, "p")[0] == "TIMEOUT: mutator took >42s"
