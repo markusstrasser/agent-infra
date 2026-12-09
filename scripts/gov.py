@@ -182,19 +182,29 @@ def corpus_trend(now: dict, write: bool) -> tuple[str, dict | None]:
 # ── Advisory-noise decay (hooks/advisories only) ──────────────────────────────
 def advisory_noise(days: int) -> list[dict]:
     """Flag high-fire advisory hooks (action=warn, never block) for disposition.
-    Default disposition is delete/quarantine — NEVER auto-escalate to BLOCK."""
+    Default disposition is delete/quarantine — NEVER auto-escalate to BLOCK.
+    A hook with no fire in the last QUIET_DAYS of the log is left out: it has already
+    been silenced or removed, and the window only still holds its old fires."""
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     rows = load_jsonl(EVENT_LOG, since=cutoff) if EVENT_LOG.exists() else []
     fires: dict[str, int] = defaultdict(int)
     actions: dict[str, set] = defaultdict(set)
+    last: dict[str, str] = {}
     for r in rows:
         h = r.get("hook", "")
         if not h:
             continue
         fires[h] += 1
         actions[h].add(r.get("action", ""))
+        last[h] = max(last.get(h, ""), str(r.get("ts", ""))[:19])
     if not fires:
         return []
+    QUIET_DAYS = 14
+    newest = max(last.values())
+    try:
+        quiet_before = (datetime.fromisoformat(newest) - timedelta(days=QUIET_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        quiet_before = ""  # no usable timestamps: keep every hook
     counts = sorted(fires.values())
     decile = counts[int(len(counts) * 0.9)] if len(counts) >= 10 else max(counts)
     # Absolute floor: never flag "noise" on sparse telemetry — a hook that fired
@@ -205,7 +215,7 @@ def advisory_noise(days: int) -> list[dict]:
     out = []
     for h, n in sorted(fires.items(), key=lambda kv: -kv[1]):
         advisory_only = actions[h].issubset({"warn", "advise", "", "context"})
-        if n >= threshold and advisory_only:
+        if n >= threshold and advisory_only and last[h] >= quiet_before:
             out.append({
                 "hook": h, "fires": n,
                 "confidence": "medium",  # no per-fire heeded/ignored signal yet

@@ -32,6 +32,19 @@ def test_advisory_noise_flags_high_volume(monkeypatch, tmp_path):
     assert out and out[0]["hook"] == "spam"
 
 
+def test_advisory_noise_skips_hook_already_silent(monkeypatch, tmp_path):
+    """A hook silenced weeks ago still has its old fires in the window; it is not noise now.
+    Counts are equal because with fewer than 10 hooks the threshold is the top count."""
+    old = {"hook": "gone", "action": "warn", "ts": "2026-10-21T08:00:00Z"}
+    live = [{"hook": "live", "action": "warn", "ts": "2026-12-01T08:00:00Z"}] * 300
+    _patch_events(monkeypatch, tmp_path, [old] * 300 + live)
+    assert [n["hook"] for n in gov.advisory_noise(60)] == ["live"]
+    # positive control: one recent fire puts the same hook back
+    recent = {"hook": "gone", "action": "warn", "ts": "2026-11-30T08:00:00Z"}
+    _patch_events(monkeypatch, tmp_path, [old] * 299 + [recent] + live)
+    assert sorted(n["hook"] for n in gov.advisory_noise(60)) == ["gone", "live"]
+
+
 def test_advisory_noise_excludes_blocking(monkeypatch, tmp_path):
     rows = [{"hook": "blocker", "action": "block", "ts": "2026-05-29T00:00:00Z"}] * 200
     _patch_events(monkeypatch, tmp_path, rows)
