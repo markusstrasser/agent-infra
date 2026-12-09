@@ -20,7 +20,6 @@ python3 -c "
 import json, os, sys
 
 HOOK_DESCRIPTIONS = {
-    'pretool-bash-loop-guard.sh': 'blocks parser-confirmed multiline zsh syntax errors',
     'tool-tracker.sh': 'blocks duplicate file reads (>3x same file in recency window)',
     'pretool-llmx-guard.sh': 'blocks known-broken llmx patterns (-f with gemini, wrong flags)',
     'pretool-subagent-gate.sh': 'validates subagent dispatch (type, isolation, scope)',

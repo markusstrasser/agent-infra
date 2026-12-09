@@ -147,8 +147,18 @@ def test_pretool_secret_read_guard() -> None:
 
 
 def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
-    reflex = SCRIPTS / "hooks" / "operator-catch-reflex.py"
     with tempfile.TemporaryDirectory() as tmp:
+        # Stand-in UserPromptSubmit hook: echoes the translated prompt as additionalContext,
+        # so every assertion below is about the shim's translation and dedupe alone.
+        echo_hook = Path(tmp) / "hooks" / "prompt_echo_hook.py"
+        echo_hook.parent.mkdir()
+        echo_hook.write_text(
+            "import json, sys\n"
+            "d = json.load(sys.stdin)\n"
+            "print(json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',\n"
+            "    'additionalContext': 'PROMPT ECHO: ' + str(d.get('prompt') or '')}}))\n",
+            encoding="utf-8",
+        )
         env = {"AGY_HOOK_STATE_DIR": tmp, "HOME": tmp}
         payload = {
             "hookEventName": "PreInvocation",
@@ -160,13 +170,13 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
             "--event",
             "PreInvocation",
             "--run",
-            f"python3 {reflex}",
+            f"python3 {echo_hook}",
         ]
         first = _invoke(cmd_args, payload, env_extra=env)
         steps = first.get("injectSteps") or []
         assert len(steps) == 1, first
         msg = steps[0]["systemMessage"]["systemMessage"]
-        assert "OPERATOR-CATCH REFLEX" in msg, msg
+        assert "PROMPT ECHO: #f why didn't you find that horizon bug yourself?" in msg, msg
 
         # Second model call in the SAME turn (same lastUserInput) MUST dedupe to {}.
         second = _invoke(cmd_args, payload, env_extra=env)
@@ -179,7 +189,7 @@ def test_preinvocation_injects_and_dedupes_across_tool_loop() -> None:
             env_extra=env,
         )
         msg3 = third["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "OPERATOR-CATCH REFLEX" in msg3, msg3
+        assert "PROMPT ECHO: #f you missed the second horizon bug too" in msg3, msg3
 
         # Repeating the EXACT same user prompt ("#f you missed the second horizon bug too") on a NEW
         # USER_INPUT turn in the transcript MUST NOT be deduped!

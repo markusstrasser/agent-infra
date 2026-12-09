@@ -32,9 +32,8 @@
     {
       "id": "bash_safety",
       "action": "block",
-      "description": "Multiline bash / loop parse failures",
+      "description": "Streaming CLIs and untrackable backgrounded `&` commands",
       "hooks": [
-        "pretool-bash-loop-guard.sh",
         "pretool-streaming-cli-guard.sh",
         "pretool-bash-background-ampersand.py"
       ]

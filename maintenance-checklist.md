@@ -148,8 +148,6 @@ Reusable hook scripts symlinked into projects. All fail open (broken hook ≠ bl
 | Hook | Type | What it does |
 |------|------|-------------|
 | `pretool-data-guard.sh` | PreToolUse | Generalized data file protection (configurable paths) |
-| `pretool-bash-loop-guard.sh` | PreToolUse | Uses non-executing `zsh -n` to block parser-confirmed multiline control-structure errors |
-| `posttool-bash-failure-loop.sh` | PostToolUse | Detects 5+ consecutive Bash failures, warns agent to stop retrying |
 
 Live wiring: `~/.claude/settings.json` and each project's `.claude/settings.json`; commit-message checks run inside `pretool-bash-dispatch.py`.
 **Selve:** has its own prompt-type Stop hook for research quality (more sophisticated than shell version)

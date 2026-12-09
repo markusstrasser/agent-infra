@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""transcript-telemetry-alarm.py — $0 zero-LLM slow-tool, flaky-output, and grind alarm.
+"""transcript-telemetry-alarm.py — $0 zero-LLM slow-tool and flaky-output alarm.
 
 Addresses the structural gaps measured in the 2026-11-19..12-03 audit:
   1. Slow local-harness commands (pytest, cargo, nextest, ratchet.py, just, lint/verify)
@@ -8,8 +8,9 @@ Addresses the structural gaps measured in the 2026-11-19..12-03 audit:
      PostToolUse hooks never saw them).
   2. Flaky / requeued / timeout harness defects in agy command outputs (bringing
      posttool-harness-defect.sh parity to agy, where PostToolUse lacks stdout).
-  3. Tunnel-vision grind streaks: >=3 consecutive command failures or >=25 tool calls
-     without a commit or user checkpoint (Zoom-out cadence).
+
+It also delivers one-shot TOOL-NEGLECT / LANE-CARGO advisories queued by
+pretool-circuit-breaker.py (agy).
 
 Note: Context compaction is owned by each runtime's native auto-compact (`agy` ~512K,
 Claude `autoCompactWindow` guarded by `doctor.py`); this hook intentionally emits NO
@@ -23,7 +24,7 @@ Supports native agy PreInvocation output (`injectSteps`) and Claude Code
 Fail-open everywhere (Constitution P10). Opt out per repo with `.claude/telemetry-alarm-off`.
 """
 # Gov-ID: hook:transcript-telemetry-alarm
-# goal: fire deterministic slow-tool, flaky-defect, and grind zoom-out alarms from transcript telemetry
+# goal: fire deterministic slow-tool and flaky-defect alarms from transcript telemetry
 # verifier: scripts/hooks/test_transcript_telemetry_alarm.py
 # blast_radius: shared
 from __future__ import annotations
@@ -50,21 +51,11 @@ _HOOK_DIR = Path(__file__).resolve().parent
 if str(_HOOK_DIR) not in sys.path:
     sys.path.insert(0, str(_HOOK_DIR))
 
-from cli_breaker_lib import (
-    CLI_HELP_HINTS,
-    extract_tracked_cli,
-    is_benign_git_predicate,
-    is_cli_help_cmd,
-    unquote_json_str,
-)
+from cli_breaker_lib import unquote_json_str
 
 SLOW_ONCE_S = 180.0
 SLOW_REPEAT_S = 120.0
 SLOW_COOLDOWN_S = 45 * 60.0
-ERR_STREAK_THRESHOLD = 3
-ERR_COOLDOWN_S = 15 * 60.0
-GRIND_TOOL_CALLS = 25
-GRIND_COOLDOWN_S = 20 * 60.0
 INITIAL_TAIL_BYTES = 131_072
 
 _BG_START_RE = re.compile(
@@ -106,8 +97,6 @@ _FLAKY_RE = re.compile(
     r"did not reproduce|batch requeued|requeued after|^\s*FLAKY\b|^\s*TRY [2-9] (?:FAIL|PASS)\b|^\s*TIMEOUT \[",
     re.MULTILINE,
 )
-
-_COMMIT_CMD_RE = re.compile(r"\bgit\b.*\bcommit\b", re.IGNORECASE)
 
 _TOOL_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
     ("pytest", re.compile(r"\b(?:lane-)?pytest\b", re.IGNORECASE)),
@@ -169,10 +158,6 @@ def _default_state() -> dict[str, Any]:
         "slow_counts": {},
         "slow_last_alarm": {},
         "flaky_seen": [],
-        "err_streak": 0,
-        "err_last_alarm": 0.0,
-        "tool_burst": 0,
-        "grind_last_alarm": 0.0,
     }
 
 
@@ -332,47 +317,6 @@ def _maybe_flaky_alarm(cmd: str, output: str, state: dict[str, Any], alarms: lis
             return
 
 
-def _record_exit_code(
-    code: int, state: dict[str, Any], now_ts: float, alarms: list[str], *, cmd: str = ""
-) -> None:
-    if code == 0:
-        state["err_streak"] = 0
-        return
-    if cmd and is_benign_git_predicate(cmd, code):
-        return
-    cli = extract_tracked_cli(cmd) if cmd else None
-    if cli and is_cli_help_cmd(cmd, cli):
-        return
-    state["err_streak"] = int(state.get("err_streak") or 0) + 1
-    last_err = float(state.get("err_last_alarm") or 0.0)
-    if state["err_streak"] >= ERR_STREAK_THRESHOLD and (now_ts - last_err >= ERR_COOLDOWN_S):
-        state["err_last_alarm"] = now_ts
-        cli_hint = (
-            f" Run `{CLI_HELP_HINTS[cli]}` to verify the real '{cli}' CLI flags before retrying."
-            if cli and cli in CLI_HELP_HINTS
-            else ""
-        )
-        alarms.append(
-            f"ZOOM-OUT ALARM ({state['err_streak']} consecutive command failures): stop retrying "
-            "the same path. Check the error root cause, positive-control ceiling, and whether a "
-            f"tooling/environment fix is needed before another attempt.{cli_hint}"
-        )
-
-
-def _record_tool_burst(n_calls: int, state: dict[str, Any], now_ts: float, alarms: list[str]) -> None:
-    state["tool_burst"] = int(state.get("tool_burst") or 0) + n_calls
-    last_grind = float(state.get("grind_last_alarm") or 0.0)
-    if state["tool_burst"] >= GRIND_TOOL_CALLS and (now_ts - last_grind >= GRIND_COOLDOWN_S):
-        state["grind_last_alarm"] = now_ts
-        count = state["tool_burst"]
-        state["tool_burst"] = 0
-        alarms.append(
-            f"ZOOM-OUT ALARM ({count} tool calls without a commit or checkpoint): pause one step "
-            "before continuing the grind. Verify you are optimizing the right layer, check adjacent "
-            "seams, and ask if a small script or parallel gpt-6.2-sol lane cuts the work by 5x."
-        )
-
-
 def _process_agy_event(
     o: dict[str, Any],
     state: dict[str, Any],
@@ -383,16 +327,9 @@ def _process_agy_event(
     ts = _parse_iso(str(o.get("created_at") or "")) or now_ts
     c = o.get("content") if isinstance(o.get("content"), str) else ""
 
-    if t == "USER_INPUT":
-        if "<USER_REQUEST>" in c:
-            state["tool_burst"] = 0
-            state["err_streak"] = 0
-        return
-
     if t == "PLANNER_RESPONSE":
         tcs = o.get("tool_calls")
         if isinstance(tcs, list) and tcs:
-            _record_tool_burst(len(tcs), state, now_ts, alarms)
             batch: list[list[str]] = []
             for tc in tcs:
                 if not isinstance(tc, dict):
@@ -404,8 +341,6 @@ def _process_agy_event(
                     if isinstance(args, dict):
                         cmd = unquote_json_str(args.get("CommandLine") or args.get("toolSummary") or "")
                         state["last_cmd"] = cmd
-                        if _COMMIT_CMD_RE.search(cmd):
-                            state["tool_burst"] = 0
                 batch.append([name, cmd])
             state["pending_tools"] = batch
         return
@@ -430,10 +365,7 @@ def _process_agy_event(
                 desc = (raw_desc.splitlines() or [""])[0].strip() or cmd
                 state["bg_starts"][tid] = [ts, desc]
             return
-        m_exit = _EXIT_CODE_RE.search(c[:800])
-        if m_exit:
-            code = int(m_exit.group(1))
-            _record_exit_code(code, state, now_ts, alarms, cmd=cmd)
+        if _EXIT_CODE_RE.search(c[:800]):
             _maybe_flaky_alarm(cmd, c, state, alarms)
         return
 
@@ -449,9 +381,6 @@ def _process_agy_event(
         if isinstance(entry, list) and len(entry) >= 2:
             t0, cmd = float(entry[0]), str(entry[1])
             _maybe_slow_alarm(cmd, max(0.0, end_ts - t0), state, now_ts, alarms)
-        m_exit = _EXIT_CODE_RE.search(c[:800])
-        if m_exit:
-            _record_exit_code(int(m_exit.group(1)), state, now_ts, alarms, cmd=cmd)
         _maybe_flaky_alarm(cmd, c, state, alarms)
 
 
@@ -473,45 +402,26 @@ def _process_claude_event(
 
     if t == "assistant" and isinstance(msg, dict):
         if isinstance(content, list):
-            tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
-            if tool_uses:
-                _record_tool_burst(len(tool_uses), state, now_ts, alarms)
-                for tu in tool_uses:
-                    if tu.get("name") == "Bash":
-                        cmd = str((tu.get("input") or {}).get("command") or "")
-                        tid = str(tu.get("id") or "")
-                        if tid:
-                            state["claude_tool_starts"][tid] = [ts, cmd]
-                        if _COMMIT_CMD_RE.search(cmd):
-                            state["tool_burst"] = 0
+            for tu in content:
+                if isinstance(tu, dict) and tu.get("type") == "tool_use" and tu.get("name") == "Bash":
+                    cmd = str((tu.get("input") or {}).get("command") or "")
+                    tid = str(tu.get("id") or "")
+                    if tid:
+                        state["claude_tool_starts"][tid] = [ts, cmd]
         return
 
     if t == "user":
         if o.get("isCompactSummary"):
-            state["tool_burst"] = 0
-            state["err_streak"] = 0
             return
         if isinstance(content, list):
-            has_tool_result = False
             for b in content:
                 if not isinstance(b, dict) or b.get("type") != "tool_result":
                     continue
-                has_tool_result = True
                 tid = str(b.get("tool_use_id") or "")
                 entry = state["claude_tool_starts"].pop(tid, None)
                 if isinstance(entry, list) and len(entry) >= 2:
                     t0, cmd = float(entry[0]), str(entry[1])
                     _maybe_slow_alarm(cmd, max(0.0, ts - t0), state, now_ts, alarms)
-                    if b.get("is_error"):
-                        _record_exit_code(1, state, now_ts, alarms, cmd=cmd)
-                    else:
-                        _record_exit_code(0, state, now_ts, alarms, cmd=cmd)
-            if not has_tool_result and not o.get("isMeta"):
-                state["tool_burst"] = 0
-                state["err_streak"] = 0
-        elif isinstance(content, str) and not o.get("isMeta"):
-            state["tool_burst"] = 0
-            state["err_streak"] = 0
 
 
 def _pop_pending_advisory(sid8: str, now_ts: float) -> str | None:
@@ -624,15 +534,13 @@ def handle_payload(
             is_mid_session_attach = prev_offset < 0 and new_offset > 16_384
 
             for o in objs:
-                if o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
+                if o.get("type") in ("PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
                     _process_agy_event(o, state, now_ts, alarms)
                 elif o.get("type") in ("assistant", "user", "system"):
                     _process_claude_event(o, state, now_ts, alarms)
 
             if is_mid_session_attach:
                 alarms.clear()
-                state["tool_burst"] = 0
-                state["err_streak"] = 0
                 state["pending_tools"] = []
 
             _save_state(sid8, state)
@@ -640,29 +548,9 @@ def handle_payload(
     all_alarms: list[str] = ([pending_advisory] if pending_advisory else []) + alarms
     if not all_alarms:
         return {}
-    # Log-only window: drop the injection and the agy side-watch spawn (both are effects).
+    # Log-only window: drop the injection.
     if _suppressed(all_alarms[0].splitlines()[0] if all_alarms[0] else ""):
         return {}
-
-    # When a real friction alarm fires in agy, also trigger the detached cross-lab
-    # side-watch (Policy C friction trigger, cooldown-gated, fail-open).
-    if alarms and transcript is not None and dialect == "agy" and not os.environ.get("TRANSCRIPT_TELEMETRY_NO_WATCH"):
-        try:
-            sw = Path(__file__).resolve().parent / "agy-side-watch.py"
-            if sw.is_file():
-                import importlib.util as _ilu
-                spec = _ilu.spec_from_file_location("agy_side_watch", sw)
-                if spec and spec.loader:
-                    sw_mod = _ilu.module_from_spec(spec)
-                    spec.loader.exec_module(sw_mod)
-                    sw_mod.maybe_spawn_friction(
-                        sid8=sid8,
-                        cwd=cwd,
-                        transcript_path=str(transcript),
-                        reason="friction",
-                    )
-        except Exception:  # noqa: BLE001, S110 — never let watcher spawn break telemetry alarm
-            pass
 
     # Cap to 2 distinct alarms per step so injections stay concise.
     body = "\n".join(all_alarms[:2])
@@ -673,7 +561,7 @@ def handle_payload(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Deterministic slow-tool, flaky, and grind telemetry alarm.")
+    ap = argparse.ArgumentParser(description="Deterministic slow-tool and flaky-output telemetry alarm.")
     ap.add_argument("--dialect", choices=("agy", "claude"), default="agy")
     args = ap.parse_args(argv)
     try:

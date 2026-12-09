@@ -1289,7 +1289,6 @@ def test_canonical_tool_neglect_scratch_bypass_and_required_before_paid(monkeypa
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("ML_DIAG_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(telemetry_dir))
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
     monkeypatch.delenv("ML_DIAG_RECEIPT_PATH", raising=False)
 
     mod = _load_mod(HOOK, "pretool_cb_neglect")
@@ -1572,7 +1571,6 @@ def test_ml_spend_gate_and_neglect_cli_subprocess_both_dialects_and_malformed_st
     env["PRETOOL_BREAKER_STATE_DIR"] = str(tmp_path / "state")
     env["ML_DIAG_CACHE_DIR"] = str(tmp_path / "cache")
     env["TRANSCRIPT_TELEMETRY_DIR"] = str(tmp_path / "telemetry")
-    env["TRANSCRIPT_TELEMETRY_NO_WATCH"] = "1"
     env.pop("ML_DIAG_RECEIPT_PATH", None)
 
     cmd = "modal run bots/modal_ppo.py --stage e2.2 --max-dollars 1.50"
@@ -1826,7 +1824,6 @@ def test_lldb_hard_block_and_bare_arena_cargo_advisory(monkeypatch, tmp_path: Pa
     """Positive/negative controls for #154 prose->code cuts: lldb hard-block & bare arena cargo advisory."""
     _setup_dirs(monkeypatch, tmp_path)
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "telemetry"))
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
     mod = _load_mod(HOOK, "pretool_cb_lldb_cargo")
 
     arena_repo = tmp_path / "arena"

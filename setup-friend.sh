@@ -1049,8 +1049,8 @@ cat > "$HOME/.claude/hooks/spinning-detector.sh" <<'SPINNING'
 #     verification legitimately call one tool 20-40x with different args; the
 #     per-tool ceilings produced zero useful blocks and the harness reformatted
 #     them as "BLOCKED", actively misleading the agent.
-#   - No Bash handling. Bash loops are caught upstream by the PreToolUse
-#     pretool-bash-loop-guard.sh (parser-confirmed block) and posttool-bash-failure-loop.sh.
+#   - No Bash-specific handling: a Bash call counts only as an exact repeat,
+#     like any other tool.
 #   - No warn-at-5 pre-nag, and no re-firing on every call past threshold
 #     (the old >=8 branch logged ~23x per 30-call episode — pure amplification).
 #

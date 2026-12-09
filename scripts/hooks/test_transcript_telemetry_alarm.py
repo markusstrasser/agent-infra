@@ -1,4 +1,4 @@
-"""Tests for transcript-telemetry-alarm.py (slow tools, flaky outputs, grind bursts, incremental cursor)."""
+"""Tests for transcript-telemetry-alarm.py (slow tools, flaky outputs, incremental cursor)."""
 from __future__ import annotations
 
 import importlib.util
@@ -9,8 +9,6 @@ HOOK = Path(__file__).resolve().parent / "transcript-telemetry-alarm.py"
 
 
 def _load_mod():
-    import os
-    os.environ["TRANSCRIPT_TELEMETRY_NO_WATCH"] = "1"
     spec = importlib.util.spec_from_file_location("transcript_telemetry_alarm", HOOK)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -140,33 +138,6 @@ def test_flaky_alarm_fires_on_real_run_and_skips_rg_source_views(monkeypatch, tm
     assert mod.handle_payload({"conversationId": "s3", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 120) == {}
 
 
-def test_error_streak_and_grind_burst_alarms_and_resets(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
-    mod = _load_mod()
-    tr = tmp_path / "transcript.jsonl"
-    now = 1_800_000_000.0
-
-    # 3 consecutive failures -> triggers ZOOM-OUT ALARM
-    for i in range(3):
-        _append(tr, {
-            "type": "GENERIC",
-            "created_at": f"2026-12-03T10:00:0{i}Z",
-            "content": "Command exited with code 1.\nerror",
-        })
-    out = mod.handle_payload({"conversationId": "s4", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now)
-    assert "3 consecutive command failures" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
-
-    # 25 tool calls without commit -> triggers grind alarm
-    for i in range(25):
-        _append(tr, {
-            "type": "PLANNER_RESPONSE",
-            "created_at": "2026-12-03T10:05:00Z",
-            "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/f{i}.py"}}],
-        })
-    out2 = mod.handle_payload({"conversationId": "s4", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 300)
-    assert "25 tool calls without a commit" in out2["injectSteps"][0]["systemMessage"]["systemMessage"]
-
-
 def test_claude_dialect_slow_bash_alarm(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
     mod = _load_mod()
@@ -197,7 +168,8 @@ def test_mid_session_attach_suppresses_stale_history_alarms(monkeypatch, tmp_pat
     mod = _load_mod()
     tr = tmp_path / "large.jsonl"
     now = 1_800_000_000.0
-    # Write >16KB of prior history containing 30 tool calls before hook first attaches
+    # Write >16KB of prior history before the hook first attaches, ending in a slow
+    # pytest run that would fire HARNESS SPEED ALARM if it were fresh.
     for i in range(30):
         _append(tr, {
             "type": "PLANNER_RESPONSE",
@@ -205,60 +177,44 @@ def test_mid_session_attach_suppresses_stale_history_alarms(monkeypatch, tmp_pat
             "content": "x" * 700,
             "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/f{i}.py"}}],
         })
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-03T09:10:00Z",
+        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "uv run pytest -q tools/"}}],
+    })
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T09:10:00Z",
+        "content": "Tool is running as a background task with task id: mid1/task-1 Task Description: uv run pytest -q tools/",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T09:14:00Z",
+        "content": '[Message] timestamp=2026-12-03T09:14:00Z sender=mid1/task-1 content=Task id "mid1/task-1" finished with result:\nCommand exited with code 0.',
+    })
     assert tr.stat().st_size > 16_384
-    # First attach must seed offset silently and NOT alarm on stale pre-attach history
+    # First attach must seed offset silently and NOT alarm on stale pre-attach history...
     assert mod.handle_payload({"conversationId": "mid1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
-    # Subsequent fresh 3-error streak after attach MUST alarm
-    for i in range(3):
-        _append(tr, {
-            "type": "GENERIC",
-            "created_at": f"2026-12-03T10:00:0{i}Z",
-            "content": "Command exited with code 1.\nfail",
-        })
+    # ...even though it did see the stale slow run (so the silence is suppression, not a miss).
+    assert mod._load_state("mid1")["slow_counts"].get("pytest") == 1
+
+    # A fresh slow run after attach (a different family, so the stale run's cooldown
+    # does not apply) MUST alarm.
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:00Z",
+        "content": "Tool is running as a background task with task id: mid1/task-2 Task Description: cargo test --workspace",
+    })
+    _append(tr, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:04:00Z",
+        "content": '[Message] timestamp=2026-12-03T10:04:00Z sender=mid1/task-2 content=Task id "mid1/task-2" finished with result:\nCommand exited with code 0.',
+    })
     out = mod.handle_payload({"conversationId": "mid1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 10)
-    assert "3 consecutive command failures" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "HARNESS SPEED ALARM (cargo, 4.0 min" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
-def test_cli_err_streak_mentions_help_hint_with_quoted_agy_cmdline(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
-    mod = _load_mod()
-    tr = tmp_path / "cli_quoted.jsonl"
-    now = 1_800_000_000.0
-
-    # Benign git diff --quiet exit 1 x3 must NOT trigger ZOOM-OUT ALARM
-    for i in range(3):
-        _append(tr, {
-            "type": "PLANNER_RESPONSE",
-            "created_at": f"2026-12-03T10:00:0{i}Z",
-            "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("git diff --quiet HEAD")}}],
-        })
-        _append(tr, {
-            "type": "GENERIC",
-            "created_at": f"2026-12-03T10:00:0{i}Z",
-            "content": "Command exited with code 1.\n",
-        })
-    assert mod.handle_payload({"conversationId": "q1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
-
-    # 3 real land.py failures with JSON-quoted CommandLine + long truncated header -> triggers with --help hint
-    long_prefix = "Created At: x\n" + ("path " * 80) + "\nCommand exited with code 2.\nunrecognized arg"
-    for i in range(3):
-        _append(tr, {
-            "type": "PLANNER_RESPONSE",
-            "created_at": f"2026-12-03T10:01:0{i}Z",
-            "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(f"uv run python3 tools/land.py --bad-{i}")}}],
-        })
-        _append(tr, {
-            "type": "GENERIC",
-            "created_at": f"2026-12-03T10:01:0{i}Z",
-            "content": long_prefix,
-        })
-    out = mod.handle_payload({"conversationId": "q1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now + 60)
-    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "3 consecutive command failures" in msg
-    assert "land.py --help" in msg
-
-
-def test_read_file_generic_outputs_do_not_trigger_error_streak_or_fake_bg_start(monkeypatch, tmp_path: Path):
+def test_read_file_generic_outputs_do_not_fake_bg_start(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
     mod = _load_mod()
     tr = tmp_path / "read_only.jsonl"
@@ -275,11 +231,31 @@ def test_read_file_generic_outputs_do_not_trigger_error_streak_or_fake_bg_start(
             "created_at": f"2026-12-03T10:00:0{i}Z",
             "content": "Created At: x\nCommand exited with code 1.\nTool is running as a background task with task id: \\s*(\\S+)",
         })
+    # A log file read back verbatim: a well-formed bg-start line and a FLAKY line under an
+    # exit-code header. As a shell result these would register a task and alarm.
+    _append(tr, {
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-03T10:00:05Z",
+        "tool_calls": [
+            {"name": "read_file", "args": {"Path": "/tmp/agy_log_a.txt"}},
+            {"name": "read_file", "args": {"Path": "/tmp/agy_log_b.txt"}},
+        ],
+    })
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:05Z",
+        "content": "Created At: x\nTool is running as a background task with task id: r1/task-9 Task Description: uv run pytest -q",
+    })
+    _append(tr, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:00:06Z",
+        "content": "Command exited with code 1.\nFLAKY tests/test_x.py::test_y",
+    })
 
     assert mod.handle_payload({"conversationId": "r1", "transcriptPath": str(tr), "cwd": str(tmp_path)}, now=now) == {}
     state = mod._load_state("r1")
-    assert state["err_streak"] == 0
     assert state["bg_starts"] == {}
+    assert state["flaky_seen"] == []
 
 
 def test_high_context_never_emits_stop_or_handoff_alarm(monkeypatch, tmp_path: Path):
@@ -328,38 +304,57 @@ def test_sidechain_isolation_and_flock_contention(monkeypatch, tmp_path: Path):
     import fcntl
 
     monkeypatch.setenv("TRANSCRIPT_TELEMETRY_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
     mod = _load_mod()
     tr = tmp_path / "cl_side.jsonl"
     now = 1_800_000_000.0
+    claude = {"hook_event_name": "PostToolUse", "session_id": "side1", "transcript_path": str(tr), "cwd": str(tmp_path)}
 
-    # Sidechain tool failures must NOT count toward main session's err_streak
-    for i in range(3):
-        tid = f"sc-{i}"
-        _append(tr, {
-            "type": "assistant",
-            "isSidechain": True,
-            "message": {"content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"git bad-{i}"}}]},
-        })
-        _append(tr, {
-            "type": "user",
-            "isSidechain": True,
-            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "error"}]},
-        })
-    assert mod.handle_payload(
-        {"hook_event_name": "PostToolUse", "session_id": "side1", "transcript_path": str(tr), "cwd": str(tmp_path)},
-        dialect="claude",
-        now=now,
-    ) == {}
-    assert mod._load_state("side1")["err_streak"] == 0
+    # A slow (4 min) sidechain pytest must NOT alarm or count toward the main session.
+    _append(tr, {
+        "type": "assistant",
+        "isSidechain": True,
+        "timestamp": "2026-12-03T10:00:00Z",
+        "message": {"content": [{"type": "tool_use", "id": "sc-1", "name": "Bash", "input": {"command": "uv run pytest -q tests/"}}]},
+    })
+    _append(tr, {
+        "type": "user",
+        "isSidechain": True,
+        "timestamp": "2026-12-03T10:04:00Z",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "sc-1", "content": "10 passed"}]},
+    })
+    assert mod.handle_payload(claude, dialect="claude", now=now) == {}
+    state = mod._load_state("side1")
+    assert state["claude_tool_starts"] == {}
+    assert state["slow_counts"] == {}
+
+    # Positive control: the same slow run on the main chain alarms, as the first pytest count.
+    _append(tr, {
+        "type": "assistant",
+        "timestamp": "2026-12-03T10:10:00Z",
+        "message": {"content": [{"type": "tool_use", "id": "main-1", "name": "Bash", "input": {"command": "uv run pytest -q tests/"}}]},
+    })
+    _append(tr, {
+        "type": "user",
+        "timestamp": "2026-12-03T10:14:00Z",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "main-1", "content": "10 passed"}]},
+    })
+    out = mod.handle_payload(claude, dialect="claude", now=now + 60)
+    assert "HARNESS SPEED ALARM (pytest, 4.0 min, count=1)" in out["hookSpecificOutput"]["additionalContext"]
 
     # D5: when another parallel process holds the session flock, handle_payload returns {} cleanly (no dup alarm)
     lock_path = tmp_path / "state" / "lock1.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     tr_lock = tmp_path / "lock.jsonl"
-    for i in range(3):
-        _append(tr_lock, {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"modal bad-{i}"}}]})
-        _append(tr_lock, {"type": "GENERIC", "content": "Created At: x\nCommand exited with code 2.\nerror"})
+    _append(tr_lock, {
+        "type": "GENERIC",
+        "created_at": "2026-12-03T10:10:00Z",
+        "content": "Tool is running as a background task with task id: lock1/task-1 Task Description: uv run pytest -q tools/",
+    })
+    _append(tr_lock, {
+        "type": "SYSTEM_MESSAGE",
+        "created_at": "2026-12-03T10:14:00Z",
+        "content": '[Message] timestamp=2026-12-03T10:14:00Z sender=lock1/task-1 content=Task id "lock1/task-1" finished with result:\nCommand exited with code 0.',
+    })
     with lock_path.open("a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
@@ -370,13 +365,13 @@ def test_sidechain_isolation_and_flock_contention(monkeypatch, tmp_path: Path):
             ) == {}
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
-    # Once unlocked, the next call processes the delta normally and fires ZOOM-OUT ALARM
+    # Once unlocked, the next call processes the delta normally and fires the speed alarm
     out_l = mod.handle_payload(
         {"conversationId": "lock1", "transcriptPath": str(tr_lock), "cwd": str(tmp_path)},
         dialect="agy",
         now=now,
     )
-    assert "ZOOM-OUT ALARM" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "HARNESS SPEED ALARM (pytest, 4.0 min" in out_l["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
 def test_log_only_switch_silences_alarm(monkeypatch, tmp_path: Path):
@@ -384,7 +379,6 @@ def test_log_only_switch_silences_alarm(monkeypatch, tmp_path: Path):
     import sys
     from datetime import datetime, timedelta, timezone
 
-    monkeypatch.setenv("TRANSCRIPT_TELEMETRY_NO_WATCH", "1")
     monkeypatch.setenv("HOOK_TRIGGER_LOG", str(tmp_path / "triggers.jsonl"))
 
     def fire(label: str) -> str:

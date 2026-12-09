@@ -32,5 +32,5 @@ def test_global_pretools_subset_of_manifest_or_inject():
 
 
 def test_resolve_known_hook():
-    assert at.resolve_hook_file("pretool-bash-loop-guard.sh") is not None
+    assert at.resolve_hook_file("pretool-streaming-cli-guard.sh") is not None
     assert at.resolve_hook_file("pretool-circuit-breaker.py") is not None

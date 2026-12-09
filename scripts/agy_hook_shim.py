@@ -27,8 +27,7 @@ Event translations (`agy` <-> Claude):
 Usage in `~/.gemini/config/hooks.json`:
     python3 /Users/alien/Projects/agent-infra/scripts/agy_hook_shim.py \
       --event PreInvocation \
-      --run "python3 /Users/alien/Projects/agent-infra/scripts/gov_intake.py" \
-      --run "python3 /Users/alien/Projects/agent-infra/scripts/hooks/operator-catch-reflex.py"
+      --run "python3 /Users/alien/Projects/agent-infra/scripts/gov_intake.py"
 
 Fail-open by design: any internal shim failure emits a safe allow / `{}` and exits 0.
 """

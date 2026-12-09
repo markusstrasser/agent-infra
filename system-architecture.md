@@ -67,7 +67,7 @@ by path from both global and per-project `settings.json`. Change once, affects
 everywhere — which is exactly why deploying one that touches 3+ projects is a
 human-gated boundary. Convention: exit 0 (pass), exit 2 (block with message),
 stderr (advisory). Fail open unless on the explicit fail-closed list (protected
-data writes, multiline bash, repeated-failure loops). `just orient` shows the live
+data writes, repeated-failure loops). `just orient` shows the live
 event→count breakdown; `just hook-telemetry` shows what's actually firing.
 
 **Layer 3 — Skills (`~/Projects/skills/`).** Each a `SKILL.md` with optional
