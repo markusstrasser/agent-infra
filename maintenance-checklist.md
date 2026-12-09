@@ -132,14 +132,14 @@ mkdir -p .claude/rules .claude/skills
 ```
 
 ## Session Analysis (Recurring)
-- [ ] Run `/session-analyst intel 5` — analyze last 5 intel sessions for behavioral anti-patterns
-- [ ] Run `/session-analyst phenome 5` — analyze last 5 phenome sessions
+- [ ] Run `/observe health intel 7` — broken tools, human corrections and decaying hooks in the last 7 days of intel sessions
+- [ ] Run `/observe health phenome 7` — the same for phenome
 - [ ] Review `improvement-log.md` for actionable findings
 - [ ] Implement proposed fixes (hooks > rules > instructions)
 - [ ] Measure: did the fix reduce the failure rate in subsequent sessions?
 
 **Frequency:** After major work sessions, or weekly during active development.
-**Tool:** `~/Projects/skills/session-analyst/` — preprocesses transcripts via `extract_transcript.py`, dispatches to Gemini for analysis.
+**Tool:** `~/Projects/skills/observe/` — deterministic miners first, then raw transcript turns via `extract_transcript.py`.
 **Transcripts:** `~/.claude/projects/-Users-alien-Projects-{project}/` (native Claude Code storage, ~151 sessions across projects)
 
 ## Shared Hooks (`~/Projects/skills/hooks/`)
@@ -164,7 +164,6 @@ User-level subagents with persistent memory. Created 2026-03-01.
 | Agent | Memory | Model | What it does |
 |-------|--------|-------|-------------|
 | `researcher.md` | user | inherit | Cross-session research with source memory + Stop prompt hook for citation checking |
-| `session-analyst.md` | user | sonnet | Transcript analysis with recurrence tracking + Stop agent hook for output quality |
 
 ## Intel Agents (`intel/.claude/agents/`)
 Project-level subagents. Upgraded 2026-03-01 with frontmatter (memory, model, tools).

@@ -14,7 +14,7 @@
 - `/thesis-check TICKER` — adversarial stress-test (30-40 tool calls, expensive, max 2 parallel)
 - `/model-review` — cross-model adversarial (Gemini + GPT)
 - `/researcher topic` — effort-adaptive, anti-fabrication
-- `/session-analyst project N` — behavioral anti-patterns (dispatches to Gemini)
+- `/observe health [project] [days]` — broken tools, human corrections and decaying hooks across recent sessions
 
 **Mechanical work** (cheaper model fine):
 - `/batch migrate X from Y to Z` — parallel agents in worktrees
@@ -33,7 +33,7 @@
 | Agent reads the same file 4+ times or runs similar searches | Interrupt and redirect. Spinning detector catches tool loops, not semantic repetition. |
 | Long chain of searches that don't converge | Agent theater. Interrupt. |
 | You ask for a small fix, agent proposes a refactor | Say no. |
-| Agent builds something without pushing back — and it's wrong | Sycophancy failure. Note for session-analyst. |
+| Agent builds something without pushing back — and it's wrong | Sycophancy failure. Note it for `/observe`. |
 | "Out of extra usage" message | Agent will spin retrying. No hook catches this. Interrupt manually. |
 
 ## Parallel Agents
@@ -52,7 +52,7 @@
 
 ## Post-Session
 
-- Run `/session-analyst` after major work sessions or when something felt wrong. Not every session.
+- Run `/observe retro` after major work sessions or when something felt wrong. Not every session.
 - If a session had reverted work, 5-hour runs that should have been 1-hour, or repeated corrections — that's signal.
 - Friction that recurs 2+ times becomes a hook or rule.
 
@@ -107,4 +107,4 @@ Every few weeks: is agent-infra making sessions better?
 - Corrections for taught things going to zero?
 - Agent proposing improvements you hadn't thought of?
 
-If yes, working. If not, `/session-analyst`.
+If yes, working. If not, `/observe`.
