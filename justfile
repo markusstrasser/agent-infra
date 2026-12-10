@@ -51,11 +51,6 @@ who file *args:
 whence session *args:
     uv run agentlogs whence {{session}} {{args}}
 
-# Dashboard for last N days
-[group('dashboard')]
-dashboard-days days:
-    uv run python3 scripts/dashboard.py --days {{days}}
-
 # Normalize Codex/OpenAI run receipts
 [group('dashboard')]
 agent-receipts *args:
@@ -188,25 +183,6 @@ codex-hook-compat *args:
 codex-mcp-smoke *args:
     uv run --no-project python3 scripts/codex_mcp_smoke.py {{args}}
 
-# Check all research MCP servers respond (<10s)
-[group('health')]
-mcp-health:
-    #!/usr/bin/env bash
-    # `claude mcp call` no longer exists (verified 2026-09-01: `claude mcp` has add/get/list/…),
-    # so the old per-tool probes printed 5/5 FAIL while every server was healthy — a
-    # false-alarm instrument. `claude mcp list` health-checks each configured server.
-    # ANTHROPIC_API_KEY is unset for the call: with it set, claude.ai connectors are
-    # disabled by API-key precedence and would read as missing.
-    set -uo pipefail
-    echo "=== MCP server health (claude mcp list) ==="
-    out="$(env -u ANTHROPIC_API_KEY timeout 90 claude mcp list 2>&1 | sed -E 's/([?&][A-Za-z]*[Kk]ey=)[^&[:space:]]+/\1***/g')" || true
-    printf '%s\n' "$out" | grep -E ' - (✔|✘|⊘)' || printf '%s\n' "$out" | tail -5
-    conn=$(printf '%s\n' "$out" | grep -c '✔ Connected' || true)
-    fail=$(printf '%s\n' "$out" | grep -c '✘' || true)
-    echo "---"
-    echo "$conn connected, $fail failed"
-    [[ $conn -gt 0 && $fail -eq 0 ]]
-
 # Cross-project health check
 [group('health')]
 doctor:
@@ -234,6 +210,7 @@ harness-eval:
     uv run python3 -m pytest "$HOME/Projects/skills/observe/tests/test_extract_transcript.py" -q -o addopts=
     uv run python3 scripts/system_inventory.py --render --check
     uv run python3 scripts/approval_tiers.py
+    (cd "$HOME/Projects/skills" && PYTHONPATH=. uv run --no-project python3 critique/scripts/test_build_plan_close_context.py && PYTHONPATH=. uv run --no-project python3 critique/scripts/test_model_review.py)
     just stale-pointer-lint
     echo "OK: harness-eval"
 
@@ -447,17 +424,6 @@ context-health *args:
     uv run python3 scripts/agent_surface.py {{args}}
 
 
-# Canonical runner for standalone review-tool tests
-[group('health')]
-review-tool-tests:
-    cd ~/Projects/skills && PYTHONPATH=. python3 critique/scripts/test_build_plan_close_context.py
-    cd ~/Projects/skills && PYTHONPATH=. python3 critique/scripts/test_model_review.py
-
-# Browse SQLite database in web UI
-[group('dashboard')]
-datasette *args:
-    uvx datasette ~/.claude/agentlogs.db {{args}}
-
 # ── Skills ───────────────────────────────────────────────────────
 
 # Validate all skills (frontmatter, tool refs, hooks, paths)
@@ -482,62 +448,17 @@ skill-usage-watch:
 critique-cost *args:
     uv run python3 scripts/critique_cost.py {{args}}
 
-# Evaluate hand-authored skill routing fixtures
-[group('health')]
-skill-routing-eval *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run python3 scripts/skill-routing.py --cases schemas/skill-routing-cases.json {{args}}
-    uv run python3 experiments/skill-routing/eval.py
-    uv run python3 experiments/skill-routing/eval.py --regression
-
-# Probe filesystem/loader assumptions such as exact SKILL.md casing
-[group('health')]
-skill-loader-probe *args:
-    uv run python3 scripts/skill_loader_probe.py {{args}}
-
 # Validate skill references in hooks, rules, prompts, and workflow docs
 [group('health')]
 skill-reference-closure *args:
     uv run python3 scripts/skill_reference_validator.py --repo skills --repo agent-infra --repo intel --repo personal --repo publishing {{args}}
 
-# Generate skill docs from templates (--dry-run to check drift)
-[group('health')]
-skill-gen *args:
-    uv run python3 scripts/gen-skill-docs.py {{args}}
-
-# Generate a verification artifact for a claim-heavy research memo
-[group('health')]
-research-verify memo *args:
-    uv run python3 scripts/research_verifier.py {{memo}} {{args}}
-
 # ── Epistemic Metrics ─────────────────────────────────────────────
-
-# Sycophancy metric from session transcripts (word-level)
-[group('epistemic')]
-pushback *args:
-    uv run python3 scripts/pushback-index.py {{args}}
-
-# Behavioral fold detection (agent reverses position without new evidence)
-[group('epistemic')]
-fold-detect *args:
-    uv run python3 scripts/fold-detector.py {{args}}
-
-# Static analysis for unsourced claims
-[group('epistemic')]
-epistemic-lint *args:
-    uv run python3 scripts/epistemic-lint.py {{args}}
 
 # Proactive 7-vertical confounder sweep across active projects ($0 default; --redteam adds Fable review)
 [group('epistemic')]
 confounder-sweep *args:
     uv run python3 scripts/confounder_sweep.py {{args}}
-
-# Per-model /critique axis quality from .model-review artifacts (report-only).
-# `just critique-health --days 30` for current-config drift; flags noisy axes.
-[group('epistemic')]
-critique-health *args:
-    uv run python3 scripts/critique_health.py {{args}}
 
 # Post-review integration audit — did the diff implement HALLUCINATED findings?
 [group('epistemic')]
@@ -583,30 +504,10 @@ critique path *args:
     echo "drill:    just review-gate rank --review-dir .model-review --json"
     echo "next:     fold verified findings → {{path}}"
 
-# Tool-trace faithfulness from session transcripts
-[group('epistemic')]
-trace-faithfulness *args:
-    uv run python3 scripts/trace-faithfulness.py {{args}}
-
-# Pre-compaction nuance density summary
-[group('epistemic')]
-compaction-nuance *args:
-    uv run python3 scripts/compaction-nuance.py {{args}}
-
-# User #tag annotations from session transcripts
-[group('epistemic')]
-tags *args:
-    uv run python3 ~/Projects/skills/observe/scripts/extract_user_tags.py {{args}}
-
 # Deterministic $0 repo-truth receipt (net LOC, unwired shadow LOC, suite lag, worktree GB)
 [group('epistemic')]
 truth *args:
     uv run python3 scripts/repo_truth.py --repo "{{invocation_directory()}}" {{args}}
-
-# Hook trigger telemetry (default: last 7 days)
-[group('epistemic')]
-hook-telemetry *args:
-    uv run python3 scripts/hook-telemetry-report.py {{args}}
 
 # Hook ROI — fire/block triage; flags high-volume advisory NOISE to cull and over-aggressive gates to demote
 hook-roi *args:
@@ -646,16 +547,6 @@ reflect-classify *args:
 [group('epistemic')]
 reflect-review:
     uv run python3 scripts/reflect.py review
-
-# Learning loop — capture / cluster / quarantine stats
-[group('epistemic')]
-reflect-status:
-    uv run python3 scripts/reflect.py status
-
-# Learning loop — grade the pre-registered tests (compaction/PPV/throughput); --dry for safe preview
-[group('epistemic')]
-reflect-eval *args:
-    uv run python3 scripts/reflect_eval.py {{args}}
 
 # Full-corpus steer mining — incremental via scanned ledger (~$0.08/session, budget-capped)
 [group('epistemic')]
@@ -729,34 +620,9 @@ install-hooks:
     @echo "    chains no-large-binaries + append-only/protected + codebase-map (from .precommit-guards.env)"
     @echo "  (bypass: GIT_ALLOW_BINARIES=1 / GIT_ALLOW_GUARD_BYPASS=1 / SKIP_CODEBASE_MAP_REFRESH=1)"
 
-# Conformance check: is commit-time data/append-only protection LIVE in every repo?
-[group('epistemic')]
-guard-doctor *args:
-    @uv run --no-project python3 scripts/guard_doctor.py {{args}}
-
 # ── Governance ──────────────────────────────────────────────────
 
-# Audit gotchas across all projects (manual prompt / ad-hoc research)
-[group('governance')]
-gotcha-audit:
-    @echo "Use .claude/prompts/nightly-retro.md or a dedicated review prompt; no orchestrator path remains."
-
 # ── Plans ────────────────────────────────────────────────────────
-
-# Show plan status across all projects
-[group('plans')]
-plans *args:
-    uv run python3 scripts/plan-status.py {{args}}
-
-# Show only active (partial/running) plans
-[group('plans')]
-plans-active:
-    uv run python3 scripts/plan-status.py --active
-
-# Show plans as JSON (machine-readable)
-[group('plans')]
-plans-json:
-    uv run python3 scripts/plan-status.py --json
 
 # ── Sessions (agentlogs) ─────────────────────────────────────────
 
@@ -921,16 +787,6 @@ session-compact id="":
 # asks for shown evidence>" with CLAUDE_CODE_RETRY_WATCHDOG=1 to wait out a usage reset.
 # Probes and limits: research/vendor-delta-2026-11-23-agent-sweep.md (addendum).
 
-# Run a named analytical query (omit name to list available)
-[group('sessions')]
-agentlogs-query *args:
-    uv run agentlogs query {{args}}
-
-
-# Generic passthrough: agentlogs <any-subcommand>
-[group('sessions')]
-agentlogs *args:
-    uv run agentlogs {{args}}
 
 # ── Common Crawl ──────────────────────────────────────────────────
 
@@ -939,149 +795,12 @@ agentlogs *args:
 cc-ranks-refresh:
     scripts/cc-domain-ranks.sh refresh
 
-# Look up harmonic centrality + pagerank for a domain (uses cached parquet)
-[group('cc')]
-cc-rank domain:
-    scripts/cc-domain-ranks.sh lookup {{domain}}
-
-# Cloud-hosted multi-agent review of current branch (CC 2.1.120+, billed)
-[group('cc')]
-review-branch *target:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    branch=$(git branch --show-current 2>/dev/null || echo HEAD)
-    out="artifacts/ultrareview-${branch//\//-}-$(date +%Y%m%d-%H%M).json"
-    mkdir -p artifacts
-    echo "Running claude ultrareview ${1:-} → $out (timeout 30m)"
-    # CC 2.1.309: refuses off-terminal without workspace trust; target must precede the flag
-    claude ultrareview --json --timeout 30 {{target}} --trust-workspace > "$out"
-    echo "Findings: $(jq '.bugs | length' "$out" 2>/dev/null || echo unknown)"
-    echo "Output:   $out"
-
-# Delete all Claude Code state for a project (transcripts, tasks, history)
-[group('cc')]
-project-purge target:
-    @echo "Dry-run first:"
-    claude project purge {{target}} --dry-run
-    @echo
-    @echo "To confirm: claude project purge {{target}} --yes"
-
 # ── Native Tools ───────────────────────────────────────────────────
-
-# Quick operational state snapshot (branch, queue, plans, last receipt)
-[group('dashboard')]
-brief:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    branch=$(git branch --show-current 2>/dev/null || echo "detached")
-    dirty=$(git status --porcelain 2>/dev/null)
-    echo "=== meta ($branch) ==="
-    if [ -n "$dirty" ]; then
-        cnt=$(echo "$dirty" | wc -l | tr -d ' ')
-        files=$(echo "$dirty" | head -5 | awk '{print $2}' | tr '\n' ', ' | sed 's/,$//')
-        echo "Dirty: $cnt files ($files)"
-    else
-        echo "Dirty: clean"
-    fi
-    echo "Recent:"
-    git log --oneline --since="midnight" -5 2>/dev/null | sed 's/^/  /' || echo "  (none)"
-    echo "Prompts:"
-    ls .claude/prompts/*.md 2>/dev/null | xargs -I{} basename {} | sed 's/^/  /' || echo "  (none)"
-    plans=$(find .claude/plans -name '*.md' 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$plans" -gt 0 ]; then
-        echo "Plans: $plans active"
-        ls -t .claude/plans/*.md 2>/dev/null | head -3 | xargs -I{} basename {} | sed 's/^/  /'
-    fi
-    receipts="$HOME/.claude/session-receipts.jsonl"
-    if [ -f "$receipts" ]; then
-        tail -1 "$receipts" 2>/dev/null | python3 -c 'import json,sys,datetime as dt; d=json.load(sys.stdin); ts=d.get("ts",""); cost=d.get("cost_usd",0); model=d.get("model","?"); ctx=d.get("context_pct",0); delta=int((dt.datetime.now()-dt.datetime.fromisoformat(ts)).total_seconds()/60) if ts else 0; ago=(f"{delta}m" if delta<60 else (f"{delta//60}h" if delta<1440 else f"{delta//1440}d")); print(f"Receipt: {ago} ago, ${cost:.2f}, {model}, {ctx}% ctx")' 2>/dev/null
-    fi
-
-# List unimplemented proposals (steward-proposals + observe patterns)
-[group('dashboard')]
-proposals:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "=== Steward Proposals ==="
-    shopt -s nullglob
-    for f in ~/.claude/steward-proposals/*.md; do
-        if ! grep -q "IMPLEMENTED" "$f"; then
-            name=$(basename "$f" .md)
-            echo "  [ ] $name"
-        else
-            name=$(basename "$f" .md)
-            echo "  [x] $name"
-        fi
-    done
-    echo ""
-    echo "=== Design Review Patterns (actionable) ==="
-    pj="artifacts/observe/patterns.jsonl"
-    if [ -f "$pj" ]; then
-        python3 -c "
-    import json
-    for line in open('$pj'):
-        p = json.loads(line.strip())
-        if p.get('type') in ('REINVENTED_LOGIC','TOOL_GAP','MANUAL_COORDINATION') and not p.get('status'):
-            freq = p.get('frequency', '?')
-            projs = ','.join(p.get('projects', []))
-            print(f'  {p[\"name\"]} (freq={freq}, projects={projs})')
-    " 2>/dev/null || echo "  (parse error)"
-    else
-        echo "  (no patterns.jsonl)"
-    fi
 
 # ── Code Quality ──────────────────────────────────────────────────
 
-# Cyclomatic complexity report (radon) — top offenders + average
-[group('health')]
-complexity *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "=== Cyclomatic Complexity (meta/scripts) ==="
-    uvx radon cc scripts/ -a -nc -s 2>&1 | tail -25
-    echo ""
-    echo "=== Functions with complexity > 10 ==="
-    uvx radon cc scripts/ -nc -n C 2>&1 | grep -E ' - [C-F]$' | sort -t'-' -k2 -r | head -15
-    echo ""
-    count=$(uvx radon cc scripts/ -nc -n C 2>&1 | grep -cE ' - [C-F]$' || true)
-    echo "Total high-complexity functions (C+): $count"
-
 
 # ── Lint ───────────────────────────────────────────────────────────
-
-# Check for raw sqlite3.connect or Path.home()/.claude outside common/
-[group('health')]
-lint-dupes:
-    #!/usr/bin/env bash
-    ok=true
-    echo "Checking for raw sqlite3.connect..."
-    hits=$(grep -rn "sqlite3\.connect" scripts/*.py scripts/**/*.py 2>/dev/null | grep -v "common/" | grep -v "^#")
-    if [ -n "$hits" ]; then
-        echo "WARN: raw sqlite3.connect found:"
-        echo "$hits"
-        ok=false
-    else
-        echo "  PASS: no raw sqlite3.connect"
-    fi
-    echo "Checking for raw Path.home()/.claude..."
-    hits=$(grep -rn 'Path\.home.*"\.claude"' scripts/*.py scripts/**/*.py 2>/dev/null | grep -v "common/")
-    if [ -n "$hits" ]; then
-        echo "WARN: raw .claude paths found:"
-        echo "$hits"
-        ok=false
-    else
-        echo "  PASS: no raw .claude paths"
-    fi
-    echo "Checking for duplicate load_jsonl definitions..."
-    hits=$(grep -rn "def load_jsonl" scripts/*.py 2>/dev/null)
-    if [ -n "$hits" ]; then
-        echo "WARN: duplicate load_jsonl found:"
-        echo "$hits"
-        ok=false
-    else
-        echo "  PASS: no duplicate load_jsonl"
-    fi
-    $ok && echo "All checks pass" || echo "Some checks failed (advisory)"
 
 # ── Vendor Docs ──────────────────────────────────────────────────
 
@@ -1152,71 +871,7 @@ push-all *args:
 push-all-status:
     bash scripts/git-push-all.sh --status
 
-# Top 20 most-changed files per repo (churn hotspots)
-[group('git')]
-churn-hotspots since="1 year ago":
-    #!/usr/bin/env bash
-    for repo in meta intel genomics selve skills; do
-      results=$(git -C "$HOME/Projects/$repo" log --format=format: --name-only --since="{{since}}" \
-        | sed '/^$/d' | sort | uniq -c | sort -nr | head -20 2>/dev/null)
-      if [ -n "$results" ]; then
-        echo "=== $repo ==="
-        echo "$results"
-        echo
-      fi
-    done
-
-# Files most associated with fix/bug commits
-[group('git')]
-bug-hotspots since="1 year ago":
-    #!/usr/bin/env bash
-    for repo in meta intel genomics selve skills; do
-      results=$(git -C "$HOME/Projects/$repo" log -i -E --grep="fix|bug|broken" \
-        --name-only --format='' --since="{{since}}" \
-        | sed '/^$/d' | sort | uniq -c | sort -nr | head -20 2>/dev/null)
-      if [ -n "$results" ]; then
-        echo "=== $repo ==="
-        echo "$results"
-        echo
-      fi
-    done
-
-# Commit count by month per repo (velocity shape)
-[group('git')]
-velocity:
-    #!/usr/bin/env bash
-    for repo in meta intel genomics selve skills; do
-      results=$(git -C "$HOME/Projects/$repo" log --format='%ad' --date=format:'%Y-%m' \
-        | sort | uniq -c 2>/dev/null)
-      if [ -n "$results" ]; then
-        echo "=== $repo ==="
-        echo "$results"
-        echo
-      fi
-    done
-
-# Search Rejected: trailers across all repos
-[group('git')]
-discarded:
-    #!/usr/bin/env bash
-    for repo in meta intel genomics selve skills; do
-      results=$(git -C "$HOME/Projects/$repo" log --all --format='%C(yellow)%h%Creset %s%n  %b' --grep='Rejected:' -20 2>/dev/null | head -40)
-      if [ -n "$results" ]; then
-        echo "=== $repo ==="
-        echo "$results"
-        echo
-      fi
-    done
-
 # ── Knowledge ──────────────────────────────────────────────────────
-
-# Regenerate per-repo codebase maps + summary caches across 5 projects.
-# Zero-API (--no-llm), idempotent (no git churn on unchanged repos). Scheduled
-# daily 06:30 via com.agent-infra.codebase-map-refresh; run manually after large
-# script changes. Supersedes pipelines/repo-index-refresh.json (orchestrator gone).
-[group('knowledge')]
-refresh-maps:
-    scripts/refresh-codebase-maps.sh
 
 # Regenerate the compact governance index from the canonical sources (GOALS.md,
 # CLAUDE.md constitution, vetoed-decisions.md). Single source for curated-governance
@@ -1250,19 +905,6 @@ steward-reconcile *args:
 [group('knowledge')]
 questions-drain *args:
     uv run python3 scripts/questions_drain.py --repo "$(pwd)" {{args}}
-
-# Find docs that may be stale after a correction — lexical scan for a term
-# across the knowledge repos. Replaces propagate-correction.py's forward
-# term-match leg (correction-sweep pipeline retired 2026-05-29).
-[group('knowledge')]
-propagate term:
-    rg -n --type md "{{term}}" /Users/alien/Projects/personal/health/research /Users/alien/Projects/personal/health/entities/genes /Users/alien/Projects/agent-infra/research /Users/alien/Projects/intel/analysis || true
-
-# Find unresolved correction/retraction blockquotes across the knowledge
-# repos. Replaces propagate-correction.py's @correction-scan leg.
-[group('knowledge')]
-scan-corrections:
-    rg -n '^>\s*\*\*(CORRECTION|RETRACTION|REVISED|UPDATE)\b' --type md /Users/alien/Projects/personal /Users/alien/Projects/agent-infra /Users/alien/Projects/intel || true
 
 # Extract embedded skill/workflow prompts from the current Claude Code binary
 # and show the diff vs the last extracted version. The inter-version prompt

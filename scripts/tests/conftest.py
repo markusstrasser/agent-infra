@@ -2,7 +2,7 @@
 
 Handles the two recurring import issues:
 1. scripts/ isn't a package — needs sys.path
-2. Hyphenated filenames (session-features.py) need importlib
+2. Hyphenated filenames (e.g. tool-trajectory.py) need importlib
 """
 
 import importlib.util

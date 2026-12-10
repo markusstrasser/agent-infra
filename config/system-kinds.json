@@ -20,6 +20,6 @@
   "llm": ["none", "optional", "required"],
   "state": {
     "active": "expected loaded in launchctl when deployed",
-    "manifest": "repo manifest only — not required loaded (integrate-rank, reflect-eval, …)"
+    "manifest": "repo manifest only — not required loaded (integrate-rank, …)"
   }
 }

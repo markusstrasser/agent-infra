@@ -89,7 +89,7 @@ its block. `scripts/common/improvement_log.py` is the one definition of that; `p
 **`[ ]` is reserved for genuinely-actionable, still-open infra/tooling/architecture work** —
 the only stream "drain the backlog" applies to, and the only one `gov-report`/`doctor` should
 count. Two streams, one file: the behavioral ledger (`[obs]`, mined for recurrence) and the
-actionable queue (`[ ]`→`[x]`). Backfill tool: `scripts/reclassify_improvement_log.py`.
+actionable queue (`[ ]`→`[x]`).
 
 The subtract verb is the point: governance that only grows is a ratchet. `gov-report`
 surfaces retirement candidates (decayed advisories, shrink-eligible scaffolds); a

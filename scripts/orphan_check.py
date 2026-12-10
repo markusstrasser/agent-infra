@@ -63,22 +63,11 @@ INVENTORY_DIRS = ("overviews",)
 # false negative can hide — review additions.
 OCCASIONAL_MANUAL = {
     # manual convenience
-    "git-push-all.sh", "daily-recon.sh",
-    "ts-replace.py", "usage-check.py",
-    # completed one-shot migrations (harmless, delete-eligible)
-    "compress-research-index.py",
+    "git-push-all.sh", "usage-check.py",
     # repo-introspection on demand
-    "repo-outline.py", "repo-summary.py", "repo-changes.py",
-    "verify-subagent-claims.py", "researcher-postmortem.py",
-    "dispatch-with-stub.py", "parallel_mcp.py", "parallel_search.py",
-    # one-time characterization probes (kept as occasional-manual per their vetoes)
-    "tool_hallucination_probe.py", "prompt-archaeology.py",
-    # data-exhaust producer — on-demand (--today/--days N, no schedule). Its output
-    # artifacts/epistemic-metrics.jsonl has 7 live consumers (dashboard, claims-reader,
-    # trace-faithfulness, observe/session-shape, 2 advisory hooks; safe-lite-eval retired 2026-11-10). The
-    # 0-invocations/90d proxy flags it as orphan, but deleting it strands the consumers:
-    # this is the producer-of-consumed-static-output false-positive class, not dead infra.
-    "session-features.py",
+    "repo-outline.py", "repo-summary.py", "parallel_mcp.py",
+    # one-time characterization probe (kept as occasional-manual per its veto)
+    "tool_hallucination_probe.py",
     # on-demand export primitive for steering/taste mining (2026-09-26/27 research memos)
     "operator_prompts_export.py",
 }
@@ -182,7 +171,7 @@ def sibling_wired(path: Path, siblings: dict[Path, str]) -> list[str]:
     """Siblings that name this file as a path or quoted filename.
 
     Catches what the relation graph misses: `Path(__file__).with_name("x.py")` +
-    importlib (claims-reader.py) and extensionless shell wrappers that exec
+    importlib and extensionless shell wrappers that exec
     "$AGENT_INFRA/scripts/x.py" (prior-context-index). A bare stem in a comment
     does not match, so prose mentions stay unconsumed.
     """

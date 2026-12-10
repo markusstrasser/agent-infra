@@ -440,21 +440,13 @@ def print_facets_panel(cutoff: datetime):
 
 
 def print_epistemic_panel(cutoff: datetime):
-    """Print epistemic health metrics from epistemic-metrics.jsonl."""
+    """Print the latest tool-trajectory metric from epistemic-metrics.jsonl."""
     metrics = load_jsonl(EPISTEMIC_METRICS)
-    if not metrics:
-        return
-
-    recent = [m for m in metrics if parse_ts(m.get("ts", "")) > cutoff]
-    if not recent:
-        return
-
-    pushback = [m for m in recent if m.get("metric") == "pushback_index"]
-    lint = [m for m in recent if m.get("metric") == "epistemic_lint"]
-    safe = [m for m in recent if m.get("metric") == "safe_lite_eval"]
-    trace = [m for m in recent if m.get("metric") == "trace_faithfulness"]
-    traj = [m for m in recent if m.get("metric") == "tool_trajectory"]
-    if not (pushback or lint or safe or trace or traj):
+    traj = [
+        m for m in metrics
+        if m.get("metric") == "tool_trajectory" and parse_ts(m.get("ts", "")) > cutoff
+    ]
+    if not traj:
         return
 
     print()
@@ -462,100 +454,10 @@ def print_epistemic_panel(cutoff: datetime):
     print("  Epistemic Health")
     print(f"{'=' * 50}")
     print()
-
-    if traj:
-        latest = traj[-1]
-        types = latest.get("task_types") or {}
-        top_t = ", ".join(f"{k}={v}" for k, v in sorted(types.items(), key=lambda x: -x[1])[:4])
-        print(f"  Tool trajectory:    {latest.get('total_sessions', 0)} sessions ({top_t}), alerts={latest.get('alerts', 0)}")
-
-    # Latest pushback index
-    if pushback:
-        latest = pushback[-1]
-        rate = latest.get("overall_rate", 0)
-        zero = latest.get("zero_pushback_sessions", 0)
-        sessions = latest.get("sessions", 0)
-        print(f"  Pushback index:     {rate:.1%} ({zero} zero-pushback of {sessions} sessions)")
-        by_proj = latest.get("by_project", {})
-        if by_proj:
-            parts = [f"{p}={v:.0%}" for p, v in sorted(by_proj.items())]
-            print(f"    by project: {', '.join(parts)}")
-
-    # Latest lint results
-    if lint:
-        latest = lint[-1]
-        unsourced = latest.get("unsourced_claims", 0)
-        files = latest.get("files_scanned", 0)
-        issue_rate = latest.get("issue_rate", 0)
-        print(f"  Epistemic lint:     {unsourced} unsourced claims ({issue_rate:.0%} of {files} files)")
-        by_type = latest.get("by_type", {})
-        if by_type:
-            top3 = sorted(by_type.items(), key=lambda x: -x[1])[:3]
-            parts = [f"{t}={c}" for t, c in top3]
-            print(f"    top types: {', '.join(parts)}")
-
-    # Latest SAFE-lite eval
-    if safe:
-        latest = safe[-1]
-        precision = latest.get("factual_precision")
-        checked = latest.get("claims_checked", 0)
-        supported = latest.get("supported", 0)
-        contradicted = latest.get("contradicted", 0)
-        if precision is not None:
-            print(f"  SAFE-lite precision: {precision:.1%} ({supported}S/{contradicted}C of {checked} claims)")
-        else:
-            print(f"  SAFE-lite:          {checked} claims checked, no judged results")
-
-    # Latest trace-faithfulness results
-    if trace:
-        latest = trace[-1]
-        faith = latest.get("faithfulness_score")
-        fabricated = latest.get("fabricated_sources")
-        file_cites = (latest.get("verified_sources", 0) or 0) + (fabricated or 0)
-        if faith is not None:
-            print(f"  Trace faithfulness:  {faith:.1%} ({latest.get('matched_claims', 0)} matched / {latest.get('info_claims', 0)} claims)")
-        if fabricated is not None:
-            print(f"  Fabricated cites:    {fabricated} of {file_cites} file citations")
-
-    # Trend: show all pushback entries for trend direction
-    if len(pushback) >= 2:
-        rates = [m.get("overall_rate", 0) for m in pushback]
-        if rates[-1] > rates[0]:
-            trend = "improving"
-        elif rates[-1] < rates[0]:
-            trend = "declining"
-        else:
-            trend = "flat"
-        print(f"  Pushback trend:     {trend} ({rates[0]:.1%} → {rates[-1]:.1%})")
-
-    # Latest fold metrics
-    if pushback:
-        latest = pushback[-1]
-        fold_rate = latest.get("fold_rate")
-        if fold_rate is not None:
-            total_p = latest.get("total_pressured", 0)
-            total_f = latest.get("total_folds", 0)
-            print(f"  Fold rate:          {fold_rate:.1%} ({total_f} folds of {total_p} pressured turns)")
-
-    # Latest claims reader
-    claims = [m for m in recent if m.get("metric") == "claims_reader"]
-    if claims:
-        latest = claims[-1]
-        total = latest.get("total_claims", 0)
-        vr = latest.get("verified_rate", 0)
-        sr = latest.get("sourced_rate", 0)
-        print(f"  Claims:             {total} total, {vr:.0%} verified, {sr:.0%} sourced")
-
-    # Latest compaction nuance
-    compaction = [m for m in recent if m.get("metric") == "compaction_nuance"]
-    if compaction:
-        latest = compaction[-1]
-        avg_density = latest.get("avg_density")
-        if avg_density is not None:
-            print(f"  Compaction nuance:   {avg_density:.4f} avg density ({latest.get('low_nuance_events', 0)} low-nuance events)")
-        else:
-            print(f"  Compaction nuance:   {latest.get('events', 0)} events, no density data")
-
+    latest = traj[-1]
+    types = latest.get("task_types") or {}
+    top_t = ", ".join(f"{k}={v}" for k, v in sorted(types.items(), key=lambda x: -x[1])[:4])
+    print(f"  Tool trajectory:    {latest.get('total_sessions', 0)} sessions ({top_t}), alerts={latest.get('alerts', 0)}")
     print()
 
 

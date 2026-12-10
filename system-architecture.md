@@ -68,7 +68,7 @@ everywhere — which is exactly why deploying one that touches 3+ projects is a
 human-gated boundary. Convention: exit 0 (pass), exit 2 (block with message),
 stderr (advisory). Fail open unless on the explicit fail-closed list (protected
 data writes, repeated-failure loops). `just orient` shows the live
-event→count breakdown; `just hook-telemetry` shows what's actually firing.
+event→count breakdown; `just hook-roi` shows what's actually firing.
 
 **Layer 3 — Skills (`~/Projects/skills/`).** Each a `SKILL.md` with optional
 `references/`. Symlinked into the global skills dir by `friend-sync.sh` so they load
@@ -131,7 +131,7 @@ User message → UserPromptSubmit hooks (context-warn, feedback intake, tab colo
       PreToolUse hooks (matched by tool name) — may BLOCK (exit 2) or ADVISE
       → tool executes →
       PostToolUse hooks — warn / log / inject guidance
-  → model stops → Stop hooks (plan-status, verify-claimed-work, uncommitted-warn)
+  → model stops → Stop hooks (e.g. uncommitted-warn)
 ```
 
 ### Compaction / session end
@@ -194,8 +194,7 @@ blast_radius; see `.claude/rules/gov-id.md`) — the corpus is meant to shrink a
 capability rises, not just grow.
 
 **Measurement scripts** (epistemic instrumentation, all in `scripts/`):
-`supervision-kpi.py`, `calibration-canary.py`, `pushback-index.py`,
-`trace-faithfulness.py`, `epistemic-lint.py`, `fold-detector.py`.
+`supervision-kpi.py`, `tool-trajectory.py`.
 
 **Deterministic RSI** (`scripts/autoresearch.py` + `experiments/`): mutates a small
 editable surface, runs a *real locked eval*, keeps or discards. Boundary: RSI
@@ -241,7 +240,7 @@ only real check. **`just orient` is part of the fix:** when the question is "wha
 | What is the system *right now*? | `just orient` (repos, loops, hooks, MCP, skills, doc freshness) |
 | Is the infra healthy? | `just doctor` |
 | What happened in recent sessions? | `just dashboard`, `uv run agentlogs recent\|search\|stats` |
-| Why does a hook fire? | `~/.claude/settings.json` or project `.claude/settings.json` → hook path → read the script; `just hook-telemetry` for what's firing |
+| Why does a hook fire? | `~/.claude/settings.json` or project `.claude/settings.json` → hook path → read the script; `just hook-roi` for what's firing |
 | What rules load for project X? | `{project}/CLAUDE.md` + `.claude/rules/` + the two global equivalents |
 | What MCP tools exist? | `just orient` (MCP section) + the session's deferred-tool list |
 | What skills exist? | `just orient` (count) + `~/Projects/skills/*/SKILL.md` |

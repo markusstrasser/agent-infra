@@ -42,40 +42,30 @@ def _fail(msg: str) -> None:
 
 
 def check_agent_infra_mcp() -> list[str]:
-    """Contract-check the agent-infra claude_agent_sdk server. Returns failures."""
+    """Contract-check the live agent-infra FastMCP server (top-level agent_infra_mcp.py,
+    the pyproject entry point). Returns failures."""
+    import asyncio
+
     fails: list[str] = []
+    root = str(_SCRIPTS.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
     import agent_infra_mcp as aim
 
-    # Server config shape (create_sdk_mcp_server ran at import — construct OK).
-    srv = aim.agent_infra_server
-    if not (isinstance(srv, dict) and srv.get("type") == "sdk"
-            and srv.get("name") == "agent-infra" and srv.get("instance") is not None):
-        fails.append(f"agent_infra: unexpected server config shape: "
-                     f"{ {k: type(v).__name__ for k, v in srv.items()} if isinstance(srv, dict) else type(srv).__name__ }")
-
-    # The 5 documented tools must exist as registered SdkMcpTool objects, each
-    # with a name + description + input schema. (A decorator/registration break
-    # or a renamed tool shows up here.)
-    expected = (
-        "search_sessions", "get_session", "search_improvement_log",
-        "get_hook_metrics", "list_recent_findings",
-    )
-    found = 0
+    tools = {t.name: t for t in asyncio.run(aim.create_mcp().list_tools())}
+    expected = ("search", "get_skill_object", "get_cognitive_lens", "get_module_contract")
     for name in expected:
-        tool = getattr(aim, name, None)
+        tool = tools.get(name)
         if tool is None:
             fails.append(f"agent_infra: missing tool '{name}'")
             continue
-        if getattr(tool, "name", None) != name:
-            fails.append(f"agent_infra:{name} .name mismatch ({getattr(tool, 'name', None)!r})")
         if not getattr(tool, "description", None):
             fails.append(f"agent_infra:{name} missing description")
-        if not getattr(tool, "input_schema", None):
-            fails.append(f"agent_infra:{name} missing input_schema")
-        found += 1
+        if not (getattr(tool, "parameters", None) or getattr(tool, "inputSchema", None)):
+            fails.append(f"agent_infra:{name} missing input schema")
 
     if not fails:
-        _ok(f"agent_infra_mcp: {found} tools registered, names + schemas intact")
+        _ok(f"agent_infra_mcp: {len(expected)} tools registered, descriptions + schemas intact")
     return fails
 
 

@@ -8,7 +8,7 @@ Correction propagation now handled by `scripts/propagate-correction.py`.
 > **Update 2026-05-29:** Both pointers above are now superseded. The
 > knowledge-index generator hook was unwired and `propagate-correction.py`
 > retired with the dormant correction-sweep pipeline (agent-infra@27f4148).
-> Correction tracing is now `just propagate` / `just scan-corrections`. The
+> Those recipes were cut 2026-12-09; trace corrections with `rg`. The
 > substrate-MCP retirement itself still stands.
 
 **Decision record:** `decisions/2026-03-17-shared-knowledge-substrate.md` (see Resolution section)
