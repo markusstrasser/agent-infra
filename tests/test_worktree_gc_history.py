@@ -189,3 +189,40 @@ def test_history_read_failure_is_degraded_and_preserves_lane(
     assert not worktree_gc.dirty_work_on_default(repo, wt)
     assert "[DEGRADED]" in capsys.readouterr().err
     assert wt.exists()
+
+
+def test_dirty_work_batches_historical_lookups_in_constant_git_logs(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive control: N unproven files trigger O(1) batched `git log`, not N walks."""
+    wt = lane(repo)
+    # Create history on main: land `landed_then_changed.txt`, then supersede it.
+    (repo / "landed_then_changed.txt").write_text("v1 landed\n")
+    git(repo, "add", "landed_then_changed.txt")
+    git(repo, "commit", "-qm", "land v1")
+    (repo / "landed_then_changed.txt").write_text("v2 newer\n")
+    git(repo, "add", "landed_then_changed.txt")
+    git(repo, "commit", "-qm", "supersede with v2")
+
+    # Worktree holds v1 (landed in history) + 25 unlanded untracked files.
+    (wt / "landed_then_changed.txt").write_text("v1 landed\n")
+    unlanded = [f"unlanded_{i:02d}.txt" for i in range(25)]
+    for name in unlanded:
+        (wt / name).write_text(f"unique {name}\n")
+
+    git_log_calls: list[list[str]] = []
+    orig_run = worktree_gc.subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "log":
+            git_log_calls.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(worktree_gc.subprocess, "run", spy_run)
+    blocking: list[str] = []
+    assert not worktree_gc.dirty_work_on_default(repo, wt, blocking_paths=blocking)
+    # `landed_then_changed.txt` is proven by history; the 25 unlanded files block.
+    assert blocking == sorted(unlanded)
+    # Batched in 1 git log call (not 26 per-file calls!).
+    assert len(git_log_calls) == 1, git_log_calls
+

@@ -1115,14 +1115,15 @@ def _archived_session_marker(wt: Path, rel: str) -> bool:
     )
 
 
-def _hidden_work(wt: Path, *, exclude_archived_caches: bool = False) -> tuple[int, int]:
-    """Ignored bytes are work; only a verified archive may cover cache exclusions."""
+def _hidden_work_counts(wt: Path) -> tuple[int, int, int]:
+    """Return (flagged, ignored_all, ignored_non_cache) in one git ls-files pass."""
     flags = run(["git", "ls-files", "-v", "-z"], cwd=wt, check=True).stdout
     flagged = sum(
         bool(entry) and (entry[0].islower() or entry[0] == "S")
         for entry in flags.split("\0")
     )
-    ignored: set[str] = set()
+    ignored_all: set[str] = set()
+    ignored_non_cache: set[str] = set()
     for extra in ([], ["--directory"]):
         paths = run(
             [
@@ -1151,16 +1152,22 @@ def _hidden_work(wt: Path, *, exclude_archived_caches: bool = False) -> tuple[in
             if checked.returncode not in (0, 1):
                 raise RuntimeError("ignored-directory evidence unknown")
             paths = os.fsdecode(checked.stdout).split("\0")
-        ignored.update(
-            p
-            for p in paths
-            if p
-            and not (
-                exclude_archived_caches
-                and (_under_derived_cache(p) or _archived_session_marker(wt, p))
-            )
-        )
-    return flagged, len(ignored)
+        for p in paths:
+            if not p:
+                continue
+            ignored_all.add(p)
+            if not (_under_derived_cache(p) or _archived_session_marker(wt, p)):
+                ignored_non_cache.add(p)
+    return flagged, len(ignored_all), len(ignored_non_cache)
+
+
+def _hidden_work(wt: Path, *, exclude_archived_caches: bool = False) -> tuple[int, int]:
+    """Ignored bytes are work; only a verified archive may cover cache exclusions."""
+    flagged, ignored_all, ignored_non_cache = _hidden_work_counts(wt)
+    return flagged, ignored_non_cache if exclude_archived_caches else ignored_all
+
+
+_DEFAULT_HIDDEN_WORK = _hidden_work
 
 
 def _tree_entries(
@@ -2234,6 +2241,73 @@ def _working_entry(wt: Path, rel: str, object_format: str) -> tuple[str, str] | 
     return mode, blob
 
 
+def _historical_paths_entries(
+    repo: Path, start: str, default: str, rels: Iterable[str]
+) -> dict[str, set[tuple[str, str] | None]]:
+    """Exact entries for many literal paths across `start..default` in batched git logs.
+
+    Batches pathspecs into `git log --full-history -m --root --raw --no-abbrev` so a
+    worktree with hundreds of unproven/untracked files pays O(1) history walks instead of
+    O(files) subprocesses (6.82s -> 0.03s on 208 paths in genome-engine, 2026-12-09).
+    """
+    out: dict[str, set[tuple[str, str] | None]] = {rel: set() for rel in rels}
+    if not out or start == default:
+        return out
+    sorted_rels = sorted(out)
+    chunk_size = 400
+    for idx in range(0, len(sorted_rels), chunk_size):
+        chunk = sorted_rels[idx : idx + chunk_size]
+        raw = subprocess.run(
+            [
+                "git",
+                "log",
+                "--full-history",
+                "-m",
+                "--root",
+                "--raw",
+                "--no-abbrev",
+                "-r",
+                "--no-renames",
+                "-z",
+                "--format=tformat:",
+                f"{start}..{default}",
+                "--",
+                *(f":(literal){rel}" for rel in chunk),
+            ],
+            cwd=repo,
+            capture_output=True,
+            check=True,
+        ).stdout
+        parts = raw.split(b"\0")
+        j = 0
+        while j < len(parts):
+            rec = parts[j].lstrip(b"\n")
+            j += 1
+            if not rec:
+                continue
+            if not rec.startswith(b":"):
+                raise ValueError(f"unexpected raw git log record: {rec[:80]!r}")
+            if j >= len(parts):
+                raise ValueError("truncated raw git log path")
+            path = os.fsdecode(parts[j])
+            j += 1
+            fields = rec[1:].decode("ascii").split()
+            if len(fields) < 5:
+                raise ValueError(f"malformed raw git log header: {rec[:80]!r}")
+            dst_mode, dst_sha = fields[1], fields[3]
+            if path in out:
+                out[path].add(None if dst_mode == "000000" else (dst_mode, dst_sha))
+            # If a commit touched a descendant under a queried literal path `anc`, then
+            # `anc` was a directory (not a file/symlink) in that commit -> tree entry None.
+            slash = path.find("/")
+            while slash != -1:
+                anc = path[:slash]
+                if anc in out:
+                    out[anc].add(None)
+                slash = path.find("/", slash + 1)
+    return out
+
+
 def _historical_path_entries(
     repo: Path, start: str, default: str, rel: str
 ) -> set[tuple[str, str] | None]:
@@ -2242,20 +2316,10 @@ def _historical_path_entries(
     Full history includes side branches and merges; never follow renames to a
     different path. None is a deletion, also valid when replaced by a directory.
     """
-    commits = run(
-        [
-            "git",
-            "log",
-            "--full-history",
-            "--format=%H",
-            f"{start}..{default}",
-            "--",
-            f":(literal){rel}",
-        ],
-        cwd=repo,
-        check=True,
-    ).stdout.splitlines()
-    return {_tree_entries(repo, commit, path=rel).get(rel) for commit in commits}
+    return _historical_paths_entries(repo, start, default, (rel,))[rel]
+
+
+_DEFAULT_HISTORICAL_PATH_ENTRIES = _historical_path_entries
 
 
 def dirty_work_on_default(
@@ -2265,6 +2329,7 @@ def dirty_work_on_default(
     expected_head: dict[str, object] | None = None,
     blocking_paths: list[str] | None = None,
     _state_hold_checked: bool = False,
+    _hidden_non_cache_checked: bool = False,
 ) -> bool:
     """Prove exact index AND working content for every locally changed path.
 
@@ -2281,8 +2346,9 @@ def dirty_work_on_default(
         default_identity = _default_identity(repo)
         if expected_head is not None and identity != expected_head:
             return False
-        if (not _state_hold_checked and _worktree_state_hold(wt)) or any(
-            _hidden_work(wt, exclude_archived_caches=True)
+        if (not _state_hold_checked and _worktree_state_hold(wt)) or (
+            not _hidden_non_cache_checked
+            and any(_hidden_work(wt, exclude_archived_caches=True))
         ):
             return False
         status = run(
@@ -2325,30 +2391,15 @@ def dirty_work_on_default(
             return False
         baseline = _tree_entries(wt, head)
         landed = _tree_entries(repo, base)
-        history: dict[str, set[tuple[str, str] | None]] = {}
-        start = None
 
-        def proven(rel: str, entry: tuple[str, str] | None) -> bool:
-            nonlocal start
+        def immediately_proven(rel: str, entry: tuple[str, str] | None) -> bool:
             if entry == landed.get(rel):
                 return True
             # No new work in this entry; its exact HEAD tree is already reachable.
-            if not commits and entry == baseline.get(rel):
-                return True
-            if rel not in history:
-                if start is None:
-                    bases = run(
-                        ["git", "merge-base", "--all", head, base],
-                        cwd=repo,
-                        check=True,
-                    ).stdout.splitlines()
-                    if len(bases) != 1:
-                        raise ValueError("ambiguous lane/default merge-base")
-                    start = bases[0]
-                history[rel] = _historical_path_entries(repo, start, base, rel)
-            return entry in history[rel]
+            return not commits and entry == baseline.get(rel)
 
         blocked: set[str] = set()
+        pending: list[tuple[str, tuple[str, str] | None]] = []
         output = subprocess.run(
             ["git", "ls-files", "--stage", "-z"],
             cwd=wt,
@@ -2373,10 +2424,11 @@ def dirty_work_on_default(
                     return False
                 continue
             working = _working_entry(wt, rel, object_format)
-            if (original != staged or original != working) and (
-                not proven(rel, staged) or not proven(rel, working)
-            ):
-                blocked.add(rel)
+            if original != staged or original != working:
+                if not immediately_proven(rel, staged):
+                    pending.append((rel, staged))
+                if not immediately_proven(rel, working):
+                    pending.append((rel, working))
         others = run(
             ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=wt,
@@ -2386,8 +2438,30 @@ def dirty_work_on_default(
             if not rel or _under_derived_cache(rel):
                 continue
             working = _working_entry(wt, rel, object_format)
-            if working is None or not proven(rel, working):
+            if working is None:
                 blocked.add(rel)
+            elif not immediately_proven(rel, working):
+                pending.append((rel, working))
+        if pending:
+            bases = run(
+                ["git", "merge-base", "--all", head, base],
+                cwd=repo,
+                check=True,
+            ).stdout.splitlines()
+            if len(bases) != 1:
+                raise ValueError("ambiguous lane/default merge-base")
+            start = bases[0]
+            needed_rels = {rel for rel, _ in pending}
+            if _historical_path_entries is _DEFAULT_HISTORICAL_PATH_ENTRIES:
+                history = _historical_paths_entries(repo, start, base, needed_rels)
+            else:
+                history = {
+                    rel: _historical_path_entries(repo, start, base, rel)
+                    for rel in sorted(needed_rels)
+                }
+            for rel, entry in pending:
+                if entry not in history[rel]:
+                    blocked.add(rel)
         if blocking_paths is not None:
             blocking_paths.extend(sorted(blocked))
         return (
@@ -2435,6 +2509,8 @@ def audit_repo(
 
     # Read-only git waits dominate (genomics: 31 trees serial pushed --check past the
     # 120 s pulse timeout). Streaming keeps its serial order; otherwise map keeps order.
+    if not items:
+        return []
     if on_row is not None or workers <= 1:
         found: Iterable[WorktreeRow | None] = map(one, items)  # lazy: rows stream as audited
     else:
@@ -2491,7 +2567,13 @@ def _audit_worktree(
     # Porcelain already omits ignored paths (.venv, caches), so every `??` line is a
     # real file somebody put here on purpose.
     untracked_work = sum(1 for ln in st.stdout.splitlines() if ln.startswith("??"))
-    flagged, ignored = _hidden_work(wt)
+    if _hidden_work is _DEFAULT_HIDDEN_WORK:
+        flagged, ignored, ignored_non_cache = _hidden_work_counts(wt)
+        hidden_non_cache_checked = True
+    else:
+        flagged, ignored = _hidden_work(wt)
+        ignored_non_cache = 0
+        hidden_non_cache_checked = False
     hold_reason = _worktree_state_hold(wt)
     try:
         codex_owner_thread = _codex_owner_thread(wt)
@@ -2521,12 +2603,20 @@ def _audit_worktree(
         if ahead > 0:
             dup = all_patches_on_main(repo, sha)
     blocking_paths: list[str] = []
+    hidden_blocks_landing = hidden_non_cache_checked and bool(
+        flagged or ignored_non_cache
+    )
     landed = (
         check_landing
         and not hold_reason
+        and not hidden_blocks_landing
         and bool(tracked_dirty or untracked_work)
         and dirty_work_on_default(
-            repo, wt, blocking_paths=blocking_paths, _state_hold_checked=True
+            repo,
+            wt,
+            blocking_paths=blocking_paths,
+            _state_hold_checked=True,
+            _hidden_non_cache_checked=hidden_non_cache_checked,
         )
     )
     return (
@@ -2867,6 +2957,23 @@ STRIP_DIRS: tuple[str, ...] = (
 )
 # A generic name: an ignored `target/` is Cargo's only beside a Cargo.toml.
 CARGO_ONLY_STRIP_DIRS: frozenset[str] = frozenset({"target"})
+# Purely regenerable cache/scratch directory basenames excluded from archive `ignored.tgz`
+# ONLY when real directories (not symlinks), git-ignored, and holding zero tracked files.
+# Non-cache untracked source files (`untracked.tgz`), non-cache ignored files (`ignored.tgz`),
+# diffs (`diff.patch`), git state (`git-state.tgz`), and `refs/wt-archive/` pins stay intact.
+IGNORED_ARCHIVE_CACHE_DIRS: frozenset[str] = frozenset(
+    {
+        ".scratch",
+        ".pytest_cache",
+        "__pycache__",
+        ".venv",
+        *UV_CACHE_DIRS,
+        "target",
+        "node_modules",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
 # Strip-class trees inside .claude/cache: the small-report ignored-cache.tgz skips them,
 # and ignored.tgz skips every strip-class tree (archive_worktree).
 _CACHE_STRIP_DIRS: tuple[str, ...] = tuple(
@@ -3923,12 +4030,16 @@ def _archive_worktree_into(
         }
         _verify_archive_payloads(ignored_tgz, manifest, cache_members)
         # Legacy small-cache/untracked artifacts remain readable. This supplemental
-        # payload closes every exclusion except the strip-class caches, and retains
-        # empty directories and modes. Those caches (.venv, .uv-cache, index-trees,
-        # source-epochs) are rebuilt from the lockfile or Git tree OIDs, and the strip
-        # mode already deletes them without an archive; carrying them made genomics'
-        # ignored.tgz ~1.7 GB on 2026-10-24 alone. stripped-caches.txt names them.
-        stripped = sorted(p.relative_to(wt).as_posix() for p in strip_candidates(wt))
+        # payload closes every exclusion except strip-class and purely regenerable
+        # git-ignored cache/scratch directories, and retains empty directories and modes.
+        # Those caches (.venv, .uv-cache, index-trees, source-epochs, .scratch,
+        # .pytest_cache, __pycache__, node_modules, .ruff_cache, .mypy_cache, Cargo target)
+        # are rebuildable and bloated ignored.tgz to GBs. stripped-caches.txt names them.
+        stripped = _ignored_archive_exclusions(
+            wt,
+            manifest,
+            [p.relative_to(wt).as_posix() for p in strip_candidates(wt)],
+        )
         (dest / "stripped-caches.txt").write_text("".join(s + "\n" for s in stripped))
         remaining = {
             rel
@@ -3991,6 +4102,73 @@ def _archive_worktree_into(
         return res
     res.ok = True
     return res
+
+
+def _ignored_archive_exclusions(
+    wt: Path,
+    manifest: dict[str, dict[str, object]],
+    base_stripped: Iterable[str],
+) -> list[str]:
+    """Sorted outermost git-ignored, untracked regenerable cache dirs omitted from ignored.tgz.
+
+    Every extra directory must be a real directory in `manifest`, confirmed git-ignored via
+    `git check-ignore --no-index`, and hold zero tracked files (`git ls-files`). Cargo `target`
+    is excluded only beside a `Cargo.toml`. Fails closed: git errors add no extra exclusions.
+    """
+    excluded: set[str] = set(base_stripped)
+    candidates: list[str] = []
+    for rel, entry in sorted(manifest.items()):
+        if entry.get("type") != "directory" or rel == ".git" or rel.startswith(".git/"):
+            continue
+        if any(rel == s or rel.startswith(f"{s}/") for s in excluded):
+            continue
+        name = Path(rel).name
+        if name not in IGNORED_ARCHIVE_CACHE_DIRS:
+            continue
+        if name in CARGO_ONLY_STRIP_DIRS:
+            parent_dir = Path(rel).parent
+            cargo_toml = wt / "Cargo.toml" if str(parent_dir) == "." else wt / parent_dir / "Cargo.toml"
+            if not cargo_toml.is_file():
+                continue
+        candidates.append(rel)
+
+    # Keep only outermost candidate roots (skip e.g. node_modules/a/node_modules).
+    outermost: list[str] = []
+    for rel in candidates:
+        if not any(rel.startswith(f"{parent}/") for parent in outermost):
+            outermost.append(rel)
+
+    if outermost:
+        ignored = subprocess.run(
+            ["git", "check-ignore", "--no-index", "--stdin", "-z"],
+            cwd=wt,
+            input=b"\0".join(os.fsencode(f"{rel}/") for rel in outermost) + b"\0",
+            capture_output=True,
+            check=False,
+        )
+        if ignored.returncode in (0, 1):
+            ignored_rels = {
+                os.fsdecode(item).rstrip("/")
+                for item in ignored.stdout.split(b"\0")
+                if item
+            }
+            ignored_outer = [rel for rel in outermost if rel in ignored_rels]
+            if ignored_outer:
+                tracked = run(["git", "ls-files", "-z", "--", *ignored_outer], cwd=wt)
+                if tracked.returncode == 0:
+                    tracked_paths = [t for t in tracked.stdout.split("\0") if t]
+                    for rel in ignored_outer:
+                        if not any(
+                            t == rel or t.startswith(f"{rel}/") for t in tracked_paths
+                        ):
+                            excluded.add(rel)
+
+    # Collapse again in case an extra candidate wraps a nested base_stripped entry.
+    final: list[str] = []
+    for rel in sorted(excluded):
+        if not any(rel.startswith(f"{parent}/") for parent in final):
+            final.append(rel)
+    return final
 
 
 def _real_subdir(wt: Path, rel: str) -> Path | None:
@@ -4689,7 +4867,8 @@ def suggest(
     """Read-only inventory; return before every mutation/receipt/planning path."""
     candidates: list[dict[str, object]] = []
     excluded: list[dict[str, object]] = []
-    for row in rows:
+
+    def inspect_row(row: WorktreeRow) -> tuple[bool, dict[str, object]] | None:
         reasons = []
         try:
             evidence = commit_evidence(row)
@@ -4753,7 +4932,7 @@ def suggest(
             if row.path.is_dir():
                 raise
             print(f"skip {row.path}: removed during the scan", file=sys.stderr)
-            continue
+            return None
         untracked_count = len([p for p in untracked.stdout.split("\0") if p])
         record: dict[str, object] = {
             "path": str(row.path),
@@ -4781,7 +4960,18 @@ def suggest(
         }
         record.update(evidence)
         record.update(candidate=not reasons, not_candidate_reasons=reasons)
-        (excluded if reasons else candidates).append(record)
+        return (not reasons, record)
+
+    if len(rows) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=SUGGEST_WORKERS) as pool:
+            inspected = list(pool.map(inspect_row, rows))
+    else:
+        inspected = [inspect_row(row) for row in rows]
+    for item in inspected:
+        if item is None:
+            continue
+        is_candidate, record = item
+        (candidates if is_candidate else excluded).append(record)
     for records in (candidates, excluded):
         records.sort(
             key=lambda r: r["size_bytes"] if r["size_bytes"] is not None else -1,
@@ -5249,7 +5439,10 @@ def _main() -> int:
         ):
             for rows in pool.map(
                 lambda repo: audit_repo(
-                    repo, with_size=False, safe_idle_min=args.safe_idle_min, workers=4
+                    repo,
+                    with_size=False,
+                    safe_idle_min=args.safe_idle_min,
+                    workers=SUGGEST_WORKERS,
                 ),
                 present,
             ):

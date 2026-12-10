@@ -606,3 +606,96 @@ def test_unreadable_orig_head_holds(
     }[content]
     _set_orig_head(wt, oid)
     _assert_orig_head_holds(repo, tmp_path, monkeypatch, capsys, wt)
+
+
+def test_ignored_tgz_excludes_regenerable_caches_and_preserves_work(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Positive control: ignored.tgz drops regenerable caches while preserving real work.
+
+    Git-ignored .scratch, .pytest_cache, __pycache__, .venv, .uv-cache, node_modules,
+    .ruff_cache, .mypy_cache, and Cargo target/ are omitted from ignored.tgz and listed
+    in stripped-caches.txt; tracked diffs, unmerged commits (refs/wt-archive/), untracked
+    source files, non-cache ignored files, and non-Cargo target/ dirs stay intact.
+    """
+    _git("config", "core.excludesFile", "/dev/null", cwd=repo)
+    (repo / ".gitignore").write_text(
+        ".scratch/\n.pytest_cache/\n__pycache__/\n.venv/\n.uv-cache/\n"
+        "node_modules/\n.ruff_cache/\n.mypy_cache/\ntarget/\nscratch/\n"
+    )
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    _git("add", ".gitignore", "Cargo.toml", cwd=repo)
+    _git("commit", "-qm", "ignore caches and add Cargo.toml", cwd=repo)
+
+    wt = _dirty_tree(repo, "cache-bloat", days=8)
+    # Unmerged commit in the worktree (must be pinned under refs/wt-archive/).
+    (wt / "committed.py").write_text("x = 1\n")
+    _git("add", "committed.py", cwd=wt)
+    _git("commit", "-qm", "unmerged work", cwd=wt)
+    unmerged_sha = _git("rev-parse", "HEAD", cwd=wt).strip()
+
+    # Tracked diff + untracked source + non-cache ignored + non-Cargo ignored target/.
+    (wt / "f.txt").write_text("one\nTWO edited\n")
+    (wt / "new_source.py").write_text("def keep(): return 42\n")
+    (wt / "scratch").mkdir()
+    (wt / "scratch" / "notes.md").write_text("keep non-dot scratch notes\n")
+    (wt / "other" / "target").mkdir(parents=True)
+    (wt / "other" / "target" / "report.txt").write_text("non-cargo target data\n")
+
+    # Regenerable git-ignored cache/scratch directories (top-level and nested).
+    excluded_files = (
+        ".scratch/huge.bin",
+        ".pytest_cache/v/cache/lastfailed",
+        "pkg/__pycache__/mod.cpython-313.pyc",
+        ".venv/lib/site.py",
+        ".uv-cache/archive/pkg.whl",
+        "node_modules/leftpad/index.js",
+        ".ruff_cache/0.8/state",
+        ".mypy_cache/3.13/mod.meta.json",
+        "target/debug/libdemo.rlib",
+    )
+    for rel in excluded_files:
+        p = wt / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"regenerable\n" * 64)
+
+    row = _row(repo, wt)
+    assert row.hold_reason is None
+    res = _run_archive(row, tmp_path / "arch")
+    assert res.ok, res.reason
+    assert not wt.exists()
+
+    # Unmerged commit is durably pinned in refs/wt-archive/.
+    assert res.ref and res.ref.startswith("refs/wt-archive/")
+    assert _git("rev-parse", res.ref, cwd=repo).strip() == unmerged_sha
+    # Tracked diff and untracked source files are preserved.
+    assert "TWO edited" in (res.dir / "tracked.patch").read_text()
+    with tarfile.open(res.dir / "untracked.tgz") as untracked:
+        assert untracked.extractfile("new_source.py").read() == b"def keep(): return 42\n"
+
+    # ignored.tgz omits every regenerable cache dir while keeping non-cache ignored work.
+    expected_stripped = [
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".scratch",
+        ".uv-cache",
+        ".venv",
+        "node_modules",
+        "pkg/__pycache__",
+        "target",
+    ]
+    stripped = (res.dir / "stripped-caches.txt").read_text().splitlines()
+    assert stripped == expected_stripped
+    with tarfile.open(res.dir / "ignored.tgz") as ignored:
+        names = set(ignored.getnames())
+        assert ignored.extractfile("scratch/notes.md").read() == b"keep non-dot scratch notes\n"
+        assert (
+            ignored.extractfile("other/target/report.txt").read()
+            == b"non-cargo target data\n"
+        )
+        for prefix in expected_stripped:
+            assert not any(
+                n == prefix or n.startswith(f"{prefix}/") for n in names
+            ), f"cache {prefix} leaked into ignored.tgz: {names}"
+
