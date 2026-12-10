@@ -23,10 +23,15 @@ from .paths import AGY_DIR, CODEX_DIR, CURSOR_DIR, OPENCODE_DIR, PROJECTS_DIR
 
 @dataclass(frozen=True)
 class RawLogSpec:
-    """On-disk raw transcript glob matching the vendor adapter's discovery set."""
+    """On-disk raw transcript glob(s) matching the vendor adapter's discovery set."""
 
     base_dir: Path
     glob: str
+    extra_globs: tuple[str, ...] = ()
+
+    @property
+    def globs(self) -> tuple[str, ...]:
+        return (self.glob, *self.extra_globs)
 
 
 @dataclass(frozen=True)
@@ -228,7 +233,11 @@ def default_vendor_specs(
         ),
         VendorSpec(
             name="codex",
-            raw_log=RawLogSpec(p_codex / "sessions", "**/*.jsonl"),
+            raw_log=RawLogSpec(
+                p_codex / "sessions",
+                "**/*.jsonl",
+                extra_globs=("**/*.jsonl.zst",),
+            ),
             tracks_session_role=True,
             stores=(codex_state5_cap, codex_thread_history_prune),
         ),
@@ -253,10 +262,10 @@ def default_vendor_specs(
     )
 
 
-def raw_log_vendors() -> dict[str, tuple[Path, str]]:
-    """Vendor -> (base_dir, glob) mapping for file-based raw log archival."""
+def raw_log_vendors() -> dict[str, tuple[Path, tuple[str, ...]]]:
+    """Vendor -> (base_dir, globs) mapping for file-based raw log archival."""
     return {
-        spec.name: (spec.raw_log.base_dir, spec.raw_log.glob)
+        spec.name: (spec.raw_log.base_dir, spec.raw_log.globs)
         for spec in default_vendor_specs()
         if spec.raw_log is not None
     }

@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from agentlogs.vendors import archive_vendor_names
@@ -36,6 +37,7 @@ DEFAULT_ROOT = Path("/Volumes/2TBPNY/agentlogs-archive")
 VENDORS = archive_vendor_names()
 TMP_SUFFIX = ".afsc-tmp"
 MIN_BYTES = 8192  # below one compression chunk the saving is noise
+ALREADY_COMPRESSED_SUFFIXES = frozenset({".zst", ".gz", ".bz2", ".xz", ".lz4"})
 
 
 def _sha(path: Path) -> str:
@@ -70,6 +72,35 @@ def compress_one(src: Path) -> int:
         tmp.unlink(missing_ok=True)
 
 
+def collect_uncompressed(
+    root: Path,
+    vendors: Sequence[str] = VENDORS,
+    *,
+    remove_stray: bool = False,
+) -> tuple[list[Path], int]:
+    """Return (files to APFS-compress, stray temp count), skipping already-compressed formats."""
+    todo: list[Path] = []
+    stray = 0
+    for vendor in vendors:
+        vendor_dir = root / vendor
+        if not vendor_dir.is_dir():
+            continue
+        for path in vendor_dir.rglob("*"):
+            if path.name.endswith(TMP_SUFFIX):
+                stray += 1
+                if remove_stray:
+                    path.unlink(missing_ok=True)
+                continue
+            if not path.is_file() or path.is_symlink() or path.name == ".DS_Store":
+                continue
+            if path.suffix.lower() in ALREADY_COMPRESSED_SUFFIXES:
+                continue
+            st = path.stat()
+            if st.st_size >= MIN_BYTES and not _compressed(st):
+                todo.append(path)
+    return todo, stray
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
@@ -79,23 +110,7 @@ def main() -> int:
         print(f"FAIL: archive root not mounted: {args.root}", file=sys.stderr)
         return 1
 
-    todo: list[Path] = []
-    stray = 0
-    for vendor in VENDORS:
-        vendor_dir = args.root / vendor
-        if not vendor_dir.is_dir():
-            continue
-        for path in vendor_dir.rglob("*"):
-            if path.name.endswith(TMP_SUFFIX):
-                stray += 1
-                if args.apply:
-                    path.unlink(missing_ok=True)
-                continue
-            if not path.is_file() or path.is_symlink() or path.name == ".DS_Store":
-                continue
-            st = path.stat()
-            if st.st_size >= MIN_BYTES and not _compressed(st):
-                todo.append(path)
+    todo, stray = collect_uncompressed(args.root, VENDORS, remove_stray=args.apply)
     raw = sum(p.stat().st_size for p in todo)
     print(f"{len(todo)} uncompressed files, {raw / 1e9:.2f} GB logical; {stray} stray temps"
           f"{' removed' if args.apply and stray else ''}")

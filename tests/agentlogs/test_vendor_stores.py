@@ -328,3 +328,109 @@ def test_sqlite_retention_truncates_wal_and_waits_for_concurrent_writer(tmp_path
     wal = Path(f"{db_path}-wal")
     assert not wal.exists() or wal.stat().st_size == 0
 
+
+def test_codex_jsonl_zst_discovery_index_check_and_no_double_compress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Positive control: Codex .jsonl.zst indexed under pre-compression .jsonl archives cleanly.
+
+    Unindexed .jsonl.zst and temp files stay untouched, and compress_archive skips .zst files
+    so archived Codex rollouts are never double-compressed with APFS LZFSE.
+    """
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import archive_raw_logs
+    import compress_archive
+
+    sessions = tmp_path / ".codex" / "sessions" / "2026" / "11" / "03"
+    sessions.mkdir(parents=True)
+    dest = tmp_path / "archive"
+    dest.mkdir()
+
+    indexed_zst = sessions / "rollout-indexed.jsonl.zst"
+    hist_zst = sessions / "rollout-history.jsonl.zst"
+    unindexed_zst = sessions / "rollout-unindexed.jsonl.zst"
+    indexed_jsonl = sessions / "rollout-plain.jsonl"
+    temp_file = sessions / "rollout-temp.jsonl.tmp"
+    fresh_zst = sessions / "rollout-fresh.jsonl.zst"
+
+    payload_zst = b"\x28\xb5\x2f\xfd" + (b"z" * 16_384)
+    payload_jsonl = b'{"type":"session_meta"}\n' * 600
+    for path, data in (
+        (indexed_zst, payload_zst),
+        (hist_zst, payload_zst),
+        (unindexed_zst, payload_zst),
+        (indexed_jsonl, payload_jsonl),
+        (temp_file, b"partial"),
+        (fresh_zst, payload_zst),
+    ):
+        path.write_bytes(data)
+
+    old_ts = time.time() - 30 * 86400
+    for path in (indexed_zst, hist_zst, unindexed_zst, indexed_jsonl, temp_file):
+        os.utime(path, (old_ts, old_ts))
+
+    # Pre-compression .jsonl paths recorded in live agentlogs.db and dest/history.db.
+    live_db = tmp_path / "agentlogs.db"
+    for db, paths in (
+        (
+            live_db,
+            [
+                str(indexed_zst).removesuffix(".zst"),
+                str(indexed_jsonl),
+                str(fresh_zst).removesuffix(".zst"),
+            ],
+        ),
+        (dest / "history.db", [str(hist_zst).removesuffix(".zst")]),
+    ):
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sources (path TEXT NOT NULL UNIQUE)")
+        con.executemany("INSERT INTO sources VALUES (?)", [(p,) for p in paths])
+        con.commit()
+        con.close()
+
+    specs = vendors.default_vendor_specs(codex_dir=tmp_path / ".codex")
+    codex_spec = next(s for s in specs if s.name == "codex")
+    assert codex_spec.raw_log is not None
+    assert "**/*.jsonl.zst" in codex_spec.raw_log.globs
+
+    monkeypatch.setattr(
+        archive_raw_logs,
+        "VENDORS",
+        {"codex": (codex_spec.raw_log.base_dir, codex_spec.raw_log.globs)},
+    )
+
+    rc = archive_raw_logs.main(
+        ["--vendor", "codex", "--dest", str(dest), "--db", str(live_db), "--apply"]
+    )
+    assert rc == 0
+
+    # Indexed .jsonl.zst (from live DB and history DB) and .jsonl moved cleanly.
+    archived_indexed_zst = dest / "codex" / "2026" / "11" / "03" / indexed_zst.name
+    archived_hist_zst = dest / "codex" / "2026" / "11" / "03" / hist_zst.name
+    archived_jsonl = dest / "codex" / "2026" / "11" / "03" / indexed_jsonl.name
+    assert not indexed_zst.exists() and archived_indexed_zst.read_bytes() == payload_zst
+    assert not hist_zst.exists() and archived_hist_zst.read_bytes() == payload_zst
+    assert not indexed_jsonl.exists() and archived_jsonl.read_bytes() == payload_jsonl
+
+    # Unindexed .jsonl.zst, temp file, and fresh (<14d) file remain untouched.
+    assert unindexed_zst.exists()
+    assert not (dest / "codex" / "2026" / "11" / "03" / unindexed_zst.name).exists()
+    assert temp_file.exists()
+    assert fresh_zst.exists()
+
+    # compress_archive selects plain .jsonl but skips .jsonl.zst (no double-compression).
+    todo, stray = compress_archive.collect_uncompressed(dest, ("codex",))
+    assert stray == 0
+    assert todo == [archived_jsonl]
+
+    # Manifest restore brings back archived .jsonl.zst byte-exact.
+    rc_restore = archive_raw_logs.main(
+        ["--vendor", "codex", "--dest", str(dest), "--restore", "--apply"]
+    )
+    assert rc_restore == 0
+    assert indexed_zst.read_bytes() == payload_zst
+    assert hist_zst.read_bytes() == payload_zst
+
+
