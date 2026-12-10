@@ -6,7 +6,7 @@ retrieval is recovered by ``metadata.parent_id`` deduplication in emb. This pres
 late decisions and avoids embedding system/tool noise or truncating a whole session.
 
 Reads the live store and, when 2TBPNY is mounted, the history store (sessions past
-the 30-day live window; agentlogs.history). A session in both is exported once, from
+the 14-day live window; agentlogs.history). A session in both is exported once, from
 the live store.
 """
 

@@ -30,6 +30,10 @@ from .adapters import ADAPTERS
 from .db import DEFAULT_DB_PATH, connect
 from .sqlro import connect_ro
 
+# Live-window retention: sessions older than this leave agentlogs.db for the
+# history store, which keeps only the head and tail of each tool output.
+LIVE_WINDOW_DAYS = 14
+
 ALL_VENDORS = tuple(ADAPTERS)
 
 
@@ -84,8 +88,8 @@ def _make_parser() -> argparse.ArgumentParser:
                           help='pass the query to FTS5 as written: "phrase", a OR b, NOT, '
                                "prefix*, NEAR(a b, 5)")
     s_search.add_argument("--all", action="store_true",
-                          help="also search the history store (sessions past the 30-day live "
-                               "window; on 2TBPNY)")
+                          help="also search the history store (sessions past the "
+                               f"{LIVE_WINDOW_DAYS}-day live window; on 2TBPNY)")
     s_search.add_argument("--mode", choices=["session", "event"], default="session")
     s_search.add_argument("--vendor")
     s_search.add_argument("--project")
@@ -136,7 +140,7 @@ def _make_parser() -> argparse.ArgumentParser:
                          help="drop FTS triggers and rebuild the index once at the end")
     h_append = hsub.add_parser("append", help="Merge live sessions about to be pruned; "
                                               "fails unless all landed")
-    h_append.add_argument("--keep-days", type=int, default=30)
+    h_append.add_argument("--keep-days", type=int, default=LIVE_WINDOW_DAYS)
     hsub.add_parser("stats", help="History store size and session range")
     for h in (h_merge, h_append):
         h.add_argument("--history-db", default=None,
@@ -203,8 +207,8 @@ def _make_parser() -> argparse.ArgumentParser:
         "prune",
         help="Delete sessions older than --keep-days and reclaim space (dry-run by default)",
     )
-    s_prune.add_argument("--keep-days", type=int, default=21,
-                         help="Retain sessions newer than this many days (default: 21)")
+    s_prune.add_argument("--keep-days", type=int, default=LIVE_WINDOW_DAYS,
+                         help=f"Retain sessions newer than this many days (default: {LIVE_WINDOW_DAYS})")
     s_prune.add_argument("--yes", "--apply", dest="apply", action="store_true",
                          help="Execute the prune (default: dry-run preview, deletes nothing)")
     s_prune.add_argument("--no-lock", action="store_true",
@@ -248,8 +252,8 @@ def _make_parser() -> argparse.ArgumentParser:
                             help="Execute maintenance (default: dry-run)")
     s_maintain.add_argument("--dest", type=Path, default=Path("/Volumes/2TBPNY/agentlogs-archive"),
                             help="Archive root for archive-before-prune snapshots")
-    s_maintain.add_argument("--keep-days", type=int, default=30,
-                            help="Retention window in days for vendor SQLite stores (default: 30)")
+    s_maintain.add_argument("--keep-days", type=int, default=LIVE_WINDOW_DAYS,
+                            help=f"Retention window in days for vendor SQLite stores (default: {LIVE_WINDOW_DAYS})")
     s_maintain.add_argument("--snapshot-keep-days", type=int, default=14,
                             help="Retention window in days for vendor snapshot/undo dirs (default: 14)")
     s_maintain.add_argument("--vendor", action="append",
@@ -422,7 +426,7 @@ def _history_ro():
 
     if not DEFAULT_HISTORY_DB.exists():
         print(f"[DEGRADED] history store not found at {DEFAULT_HISTORY_DB} (2TBPNY mounted?); "
-              "only the live 30-day window was read", file=sys.stderr)
+              f"only the live {LIVE_WINDOW_DAYS}-day window was read", file=sys.stderr)
         return None
     return connect_ro(DEFAULT_HISTORY_DB)
 

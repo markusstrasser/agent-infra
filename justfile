@@ -279,7 +279,8 @@ prior-context-rebuild *args:
 # Then CLOSE: enqueue RSI-hindsight rediscovery flags for maintain_tick /rsi close.
 [group('health')]
 blindspot *args:
-    uv run --project ~/Projects/emb python3 scripts/blindspot_miner.py --days 7 {{args}}
+    @test -x "$HOME/.local/share/uv/tools/emb/bin/python" || { echo "FAIL: emb tool python missing at ~/.local/share/uv/tools/emb/bin/python (install: uv tool install -e ~/Projects/emb)" >&2; exit 1; }
+    ~/.local/share/uv/tools/emb/bin/python scripts/blindspot_miner.py --days 7 {{args}}
     uv run python3 scripts/rsi_hindsight_enqueue.py
 
 # The OTHER miss channel: errors the loop made, self-caught, self-fixed and forgot — no human
@@ -639,7 +640,7 @@ install-hooks:
 # snapshot series (complete, for forensic who/whence: ATTACH a decompressed one).
 # Prune runs ONLY after PRAGMA integrity_check passes on the fresh archive.
 [group('sessions')]
-agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="30":
+agentlogs-archive dest="/Volumes/2TBPNY/agentlogs-archive" keep_days="14":
     #!/usr/bin/env bash
     set -euo pipefail
     DB="$HOME/.claude/agentlogs.db"
